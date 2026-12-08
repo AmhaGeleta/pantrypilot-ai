@@ -2,7 +2,7 @@
 from datetime import datetime
 
 from sqlalchemy import DateTime, String, func
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.database.session import Base
 
@@ -22,6 +22,22 @@ class User(Base):
     full_name: Mapped[str] = mapped_column(
         String(150),
         nullable=False,
+    )
+
+    pantry_items: Mapped[list["PantryItem"]] = relationship(
+        back_populates="user",
+    )
+
+    recipes: Mapped[list["Recipe"]] = relationship(
+        back_populates="user",
+    )
+
+    meal_plans: Mapped[list["MealPlan"]] = relationship(
+        back_populates="user",
+    )
+
+    grocery_lists: Mapped[list["GroceryList"]] = relationship(
+        back_populates="user",
     )
 
     created_at: Mapped[datetime] = mapped_column(
