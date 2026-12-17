@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from sqlalchemy import ForeignKey, Numeric, String
+from sqlalchemy import CheckConstraint, ForeignKey, Numeric, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.database.session import Base
@@ -9,9 +9,14 @@ from backend.database.session import Base
 class RecipeIngredient(Base):
     __tablename__ = "recipe_ingredients"
 
-    id: Mapped[int] = mapped_column(
-        primary_key=True,
+    __table_args__ = (
+        CheckConstraint(
+            "quantity > 0",
+            name="ck_recipe_ingredient_quantity_positive",
+        ),
     )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
 
     recipe_id: Mapped[int] = mapped_column(
         ForeignKey("recipes.id"),

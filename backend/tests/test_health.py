@@ -1,13 +1,5 @@
 
-from fastapi.testclient import TestClient
-
-from backend.main import app
-
-
-client = TestClient(app)
-
-
-def test_root_endpoint():
+def test_root_endpoint(client):
     response = client.get("/")
 
     assert response.status_code == 200
@@ -17,7 +9,7 @@ def test_root_endpoint():
     }
 
 
-def test_health_endpoint():
+def test_health_endpoint(client):
     response = client.get("/health")
 
     assert response.status_code == 200
@@ -27,7 +19,7 @@ def test_health_endpoint():
     }
 
 
-def test_database_health_endpoint():
+def test_database_health_endpoint(client):
     response = client.get("/health/database")
 
     assert response.status_code == 200

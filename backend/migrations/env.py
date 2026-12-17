@@ -5,7 +5,7 @@ from alembic import context
 
 from backend.database.config import settings
 from backend.database.session import Base, engine
-from backend.models.user import User  # noqa: F401
+import backend.models  # noqa: F401
 
 
 config = context.config

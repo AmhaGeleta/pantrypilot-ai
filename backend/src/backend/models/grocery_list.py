@@ -18,7 +18,7 @@ class GroceryList(Base):
     )
 
     meal_plan_id: Mapped[int | None] = mapped_column(
-        ForeignKey("meal_plans.id"),
+        ForeignKey("meal_plans.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
     )

@@ -1,6 +1,14 @@
+
 from datetime import date, datetime
 
-from sqlalchemy import Date, DateTime, ForeignKey, String, func
+from sqlalchemy import (
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    String,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.database.session import Base
@@ -8,6 +16,13 @@ from backend.database.session import Base
 
 class MealPlan(Base):
     __tablename__ = "meal_plans"
+
+    __table_args__ = (
+        CheckConstraint(
+            "end_date >= start_date",
+            name="ck_meal_plan_valid_date_range",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(
         primary_key=True,

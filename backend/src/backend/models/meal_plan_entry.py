@@ -1,6 +1,15 @@
+
 from datetime import date, datetime
 
-from sqlalchemy import Date, DateTime, ForeignKey, Integer, String, func
+from sqlalchemy import (
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.database.session import Base
@@ -8,6 +17,13 @@ from backend.database.session import Base
 
 class MealPlanEntry(Base):
     __tablename__ = "meal_plan_entries"
+
+    __table_args__ = (
+        CheckConstraint(
+            "servings >= 1",
+            name="ck_meal_plan_entry_servings_positive",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(
         primary_key=True,
