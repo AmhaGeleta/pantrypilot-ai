@@ -11,7 +11,6 @@ from backend.services.grocery_list import (
     GroceryListItemNotFoundError,
 )
 
-from backend.services.grocery_list import GroceryListService
 from backend.services.recipe import IngredientNotFoundError
 
 from backend.schemas.grocery_list import (
@@ -20,6 +19,7 @@ from backend.schemas.grocery_list import (
     GroceryListResponse,
     GroceryListItemCreate,
     GroceryListItemUpdate,
+    GroceryListGenerateRequest
 )
 
 
@@ -253,5 +253,36 @@ def delete_grocery_list_item(
     ) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/generate",
+    response_model=GroceryListResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def generate_grocery_list(
+    user_id: int,
+    generation_data: GroceryListGenerateRequest,
+    service: GroceryListService = Depends(
+        get_grocery_list_service
+    ),
+):
+    try:
+        return service.generate_grocery_list(
+            user_id=user_id,
+            generation_data=generation_data,
+        )
+
+    except (UserNotFoundError, MealPlanNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc

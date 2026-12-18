@@ -151,3 +151,24 @@ class GroceryListResponse(BaseModel):
     created_at: datetime
 
     items: list[GroceryListItemResponse]
+
+
+class GroceryListGenerateRequest(BaseModel):
+    meal_plan_id: int = Field(gt=0)
+
+    name: str = Field(
+        min_length=1,
+        max_length=150,
+    )
+
+    deduct_pantry_inventory: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("Grocery list name cannot be blank")
+
+        return value

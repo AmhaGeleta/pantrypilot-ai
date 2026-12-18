@@ -1,8 +1,30 @@
 
 from sqlalchemy.orm import Session
 
+from datetime import date
+from decimal import Decimal, ROUND_UP
+
+from backend.domain.ingredient_aggregator import (
+    IngredientRequirement,
+    aggregate_ingredients,
+)
+
+from backend.domain.pantry_deduction import (
+    PantryInventory,
+    deduct_pantry_inventory,
+)
+
+from backend.repositories.pantry_item import (
+    PantryItemRepository,
+)
+
+from backend.schemas.grocery_list import (
+    GroceryListGenerateRequest,
+)
+
 from backend.models.grocery_list import GroceryList
 from backend.models.grocery_list_item import GroceryListItem
+from backend.models.meal_plan import MealPlan
 
 from backend.repositories.grocery_list import GroceryListRepository
 from backend.repositories.grocery_list_item import GroceryListItemRepository
@@ -42,7 +64,199 @@ class GroceryListService:
         self.meal_plan_repository = MealPlanRepository(db)
         self.user_repository = UserRepository(db)
         self.ingredient_repository = IngredientRepository(db)
+        self.pantry_item_repository = PantryItemRepository(db)
         self.db = db
+
+
+    def _extract_ingredient_requirements(
+        self,
+        meal_plan: MealPlan,
+    ) -> list[IngredientRequirement]:
+
+        requirements: list[IngredientRequirement] = []
+
+        for entry in meal_plan.entries:
+
+            recipe = entry.recipe
+
+            for recipe_ingredient in recipe.recipe_ingredients:
+
+                requirements.append(
+                    IngredientRequirement(
+                        ingredient_id=recipe_ingredient.ingredient_id,
+                        quantity=recipe_ingredient.quantity,
+                        unit=recipe_ingredient.unit,
+                        recipe_servings=recipe.servings,
+                        planned_servings=entry.servings,
+                    )
+                )
+
+        return requirements
+
+
+    def _extract_pantry_inventory(
+        self,
+        user_id: int,
+    ) -> list[PantryInventory]:
+
+        pantry_items = (
+            self.pantry_item_repository.get_by_user_id(user_id)
+        )
+
+        return [
+            PantryInventory(
+                ingredient_id=item.ingredient_id,
+                quantity=item.quantity,
+                unit=item.unit,
+                expiration_date=item.expiration_date,
+            )
+            for item in pantry_items
+        ]
+
+
+    def _prepare_quantity_for_persistence(
+        self,
+        quantity: Decimal,
+    ) -> Decimal:
+
+        if not quantity.is_finite() or quantity <= 0:
+            raise ValueError(
+                "Quantity must be finite and greater than zero"
+            )
+
+        maximum_quantity = Decimal("99999999.99")
+
+        if quantity > maximum_quantity:
+            raise ValueError(
+                "Quantity exceeds maximum supported value"
+            )
+
+        rounded_quantity = quantity.quantize(
+            Decimal("0.01"),
+            rounding=ROUND_UP,
+        )
+
+        return rounded_quantity
+
+
+    def generate_grocery_list(
+        self,
+        user_id: int,
+        generation_data: GroceryListGenerateRequest,
+    ) -> GroceryList:
+
+        try:
+            # 1. Validate user.
+            user = self.user_repository.get_by_id(user_id)
+
+            if user is None:
+                raise UserNotFoundError("User does not exist")
+
+            # 2. Validate meal plan ownership.
+            meal_plan = self.meal_plan_repository.get_by_id(
+                generation_data.meal_plan_id,
+                user_id,
+            )
+
+            if meal_plan is None:
+                raise MealPlanNotFoundError(
+                    "Meal plan does not exist or does not belong to this user"
+                )
+
+            # 3. Extract ingredient requirements.
+            requirements = self._extract_ingredient_requirements(
+                meal_plan
+            )
+
+            if not requirements:
+                raise ValueError(
+                    "Meal plan does not contain ingredient requirements"
+                )
+
+            # 4. Aggregate ingredient quantities.
+            aggregated_ingredients = aggregate_ingredients(
+                requirements
+            )
+
+            # 5. Optionally deduct pantry inventory.
+            if generation_data.deduct_pantry_inventory:
+
+                inventory = self._extract_pantry_inventory(
+                    user_id
+                )
+
+                aggregated_ingredients = deduct_pantry_inventory(
+                    requirements=aggregated_ingredients,
+                    inventory=inventory,
+                    reference_date=max(
+                        date.today(),
+                        meal_plan.end_date,
+                    ),
+                )
+
+            # 6. Prepare quantities for persistence.
+            prepared_items = [
+                (
+                    ingredient.ingredient_id,
+                    self._prepare_quantity_for_persistence(
+                        ingredient.quantity
+                    ),
+                    ingredient.unit,
+                )
+                for ingredient in aggregated_ingredients
+            ]
+
+            # 7. Create grocery list.
+            grocery_list = GroceryList(
+                user_id=user_id,
+                meal_plan_id=meal_plan.id,
+                name=generation_data.name,
+            )
+
+            grocery_list = (
+                self.grocery_list_repository.create(
+                    grocery_list
+                )
+            )
+
+            grocery_list_id = grocery_list.id
+
+            # 8. Create grocery list items.
+            for ingredient_id, quantity, unit in prepared_items:
+
+                grocery_list_item = GroceryListItem(
+                    grocery_list_id=grocery_list_id,
+                    ingredient_id=ingredient_id,
+                    quantity=quantity,
+                    unit=unit,
+                )
+
+                self.grocery_list_item_repository.create(
+                    grocery_list_item
+                )
+
+            # 9. Retrieve complete relationship graph.
+            created_grocery_list = (
+                self.grocery_list_repository.get_by_id(
+                    grocery_list_id,
+                    user_id,
+                )
+            )
+
+            if created_grocery_list is None:
+                raise RuntimeError(
+                    "Failed to retrieve generated grocery list"
+                )
+
+            # 10. Commit the transaction.
+            self.db.commit()
+
+            return created_grocery_list
+
+        except Exception:
+            self.db.rollback()
+            raise
+
 
     def create_grocery_list(
         self,
