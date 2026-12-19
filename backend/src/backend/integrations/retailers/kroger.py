@@ -4,7 +4,10 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 from backend.integrations.retailers.auth import KrogerTokenManager
-from backend.integrations.retailers.base import RetailerProvider
+from backend.integrations.retailers.base import (
+    RetailerProvider,
+    RetailerProviderError,
+)
 from backend.integrations.retailers.config import KrogerSettings
 from backend.integrations.retailers.models import (
     RetailerLocation,
@@ -13,7 +16,8 @@ from backend.integrations.retailers.models import (
 )
 
 
-class KrogerAPIError(Exception):
+class KrogerAPIError(RetailerProviderError):
+
     def __init__(
         self,
         message: str,

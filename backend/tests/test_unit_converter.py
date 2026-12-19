@@ -276,3 +276,56 @@ def test_all_registry_definitions_are_valid():
         assert base_definition.dimension == definition.dimension
         assert base_definition.conversion_factor == Decimal("1")
         assert base_definition.base_unit == definition.base_unit
+
+
+@pytest.mark.parametrize(
+    "unit,expected",
+    [
+        ("gal", "gallon"),
+        ("gallon", "gallon"),
+        ("gallons", "gallon"),
+        ("qt", "quart"),
+        ("qts", "quart"),
+        ("quarts", "quart"),
+        ("pt", "pint"),
+        ("pts", "pint"),
+        ("pints", "pint"),
+        ("ct", "piece"),
+        ("count", "piece"),
+        ("counts", "piece"),
+    ],
+)
+def test_normalize_retail_package_units(unit, expected):
+    assert normalize_unit(unit) == expected
+
+
+@pytest.mark.parametrize(
+    "quantity,from_unit,to_unit,expected",
+    [
+        ("1", "gal", "qt", "4"),
+        ("1", "gal", "pt", "8"),
+        ("1", "gal", "fl oz", "128"),
+        ("0.5", "gal", "fl oz", "64"),
+        ("96", "fl oz", "gal", "0.75"),
+        ("1", "qt", "pt", "2"),
+        ("1", "qt", "fl oz", "32"),
+        ("1", "pt", "fl oz", "16"),
+        ("1", "gal", "ml", "3785.411784"),
+        ("1", "qt", "ml", "946.352946"),
+        ("1", "pt", "ml", "473.176473"),
+        ("12", "ct", "piece", "12"),
+    ],
+)
+def test_convert_retail_package_units(
+    quantity,
+    from_unit,
+    to_unit,
+    expected,
+):
+    result = convert_unit(
+        Decimal(quantity),
+        from_unit,
+        to_unit,
+    )
+
+    assert result == Decimal(expected)

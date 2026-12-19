@@ -86,6 +86,24 @@ UNIT_REGISTRY: dict[str, UnitDefinition] = {
         "milliliter",
         Decimal("29.5735295625"),
     ),
+    "gallon": UnitDefinition(
+        "gallon",
+        UnitDimension.VOLUME,
+        "milliliter",
+        Decimal("3785.411784"),
+    ),
+    "quart": UnitDefinition(
+        "quart",
+        UnitDimension.VOLUME,
+        "milliliter",
+        Decimal("946.352946"),
+    ),
+    "pint": UnitDefinition(
+        "pint",
+        UnitDimension.VOLUME,
+        "milliliter",
+        Decimal("473.176473"),
+    ),
 
     # Count
     "piece": UnitDefinition(
@@ -145,6 +163,30 @@ UNIT_ALIASES: dict[str, str] = {
     "fluid ounce": "fluid_ounce",
     "fluid ounces": "fluid_ounce",
     "fluid_ounces": "fluid_ounce",
+    "floz": "fluid_ounce",
+    # Gallon
+    "gal": "gallon",
+    "gallon": "gallon",
+    "gallons": "gallon",
+
+    # Quart
+    "qt": "quart",
+    "qts": "quart",
+    "quart": "quart",
+    "quarts": "quart",
+
+    # Pint
+    "pt": "pint",
+    "pts": "pint",
+    "pint": "pint",
+    "pints": "pint",
+
+    # Retail packaging count
+    "ct": "piece",
+    "count": "piece",
+    "counts": "piece",
+    "pk": "piece",
+    "pack": "piece",
 
     # Count
     "pc": "piece",

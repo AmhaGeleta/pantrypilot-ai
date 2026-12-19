@@ -6,6 +6,10 @@ from backend.integrations.retailers.models import (
 )
 
 
+class RetailerProviderError(Exception):
+    pass
+
+
 class RetailerProvider(ABC):
 
     @property
