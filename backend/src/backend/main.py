@@ -19,6 +19,9 @@ from backend.database.session import get_db
 
 from backend.dependencies.retailers import RetailerResources
 
+from backend.routers.basket_optimization import (
+    router as basket_optimization_router,
+)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -59,6 +62,7 @@ app.include_router(recipe_router)
 app.include_router(meal_plan_router)
 app.include_router(grocery_list.router)
 app.include_router(price_comparison_router)
+app.include_router(basket_optimization_router)
 
 
 @app.get("/")

@@ -67,22 +67,31 @@ class RetailerResources:
             self._provider = None
 
 
-def get_price_comparison_service(
+def get_retailer_provider(
     request: Request,
-) -> PriceComparisonService:
+) -> RetailerProvider:
 
     resources: RetailerResources = (
         request.app.state.retailer_resources
     )
 
     try:
-        provider = resources.get_provider()
+        return resources.get_provider()
 
     except ValidationError:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Retailer integration is not configured",
         ) from None
+
+
+def get_price_comparison_service(
+    request: Request,
+) -> PriceComparisonService:
+
+    provider = get_retailer_provider(
+        request
+    )
 
     return PriceComparisonService(
         provider=provider,
