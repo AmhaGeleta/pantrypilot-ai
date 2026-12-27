@@ -32,4 +32,15 @@ chroma_db/
 
 # MLflow
 mlruns/
+# Test coverage
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
 EOF
+
+# Test coverage
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
