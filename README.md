@@ -198,3 +198,5 @@ The project emphasizes:
 ## License
 
 License not yet selected.
+
+[![Medium](https://img.shields.io/badge/Medium-Technical%20Blog-black?logo=medium)](MEDIUM_URL)
