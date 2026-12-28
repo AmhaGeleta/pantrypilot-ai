@@ -199,4 +199,4 @@ The project emphasizes:
 
 License not yet selected.
 
-[![Medium](https://img.shields.io/badge/Medium-Technical%20Blog-black?logo=medium)](MEDIUM_URL)
+[![Medium](https://img.shields.io/badge/Medium-Technical%20Blog-black?logo=medium)]([MEDIUM_URL](https://medium.com/@amhangeleta/beyond-keyword-matching-how-vector-embeddings-help-find-the-right-grocery-ingredients-aea703cba051))
