@@ -195,8 +195,12 @@ The project emphasizes:
 - Automated testing and continuous improvement.
 - Observable and evaluable AI workflows.
 
+## Technical Articles
+
+- [Beyond Keyword Matching: How Vector Embeddings Help Find the Right Grocery Ingredients](https://medium.com/@amhangeleta/beyond-keyword-matching-how-vector-embeddings-help-find-the-right-grocery-ingredients-aea703cba051)
+
 ## License
 
 License not yet selected.
 
-[![Medium](https://img.shields.io/badge/Medium-Technical%20Blog-black?logo=medium)]([MEDIUM_URL](https://medium.com/@amhangeleta/beyond-keyword-matching-how-vector-embeddings-help-find-the-right-grocery-ingredients-aea703cba051))
+
