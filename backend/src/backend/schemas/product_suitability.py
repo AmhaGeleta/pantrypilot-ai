@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -9,6 +11,34 @@ from backend.domain.product_suitability import (
     ProductSuitability,
 )
 
+class ProductEvidenceProposalResponse(BaseModel):
+
+    model_config = ConfigDict(extra="forbid")
+
+    attribute: str
+
+    observed_value: str
+
+    source_field: Literal[
+        "product_name",
+        "brand",
+        "package_size",
+    ]
+
+    evidence_text: str
+
+    @field_validator(
+        "attribute",
+        "observed_value",
+        "evidence_text",
+    )
+    @classmethod
+    def validate_non_blank(cls, value: str) -> str:
+
+        if not value.strip():
+            raise ValueError("Evidence fields cannot be blank")
+
+        return value
 
 class ProductAssessmentResponse(BaseModel):
 
@@ -24,6 +54,10 @@ class ProductAssessmentResponse(BaseModel):
     suitability: ProductSuitability
 
     reason: str
+
+    proposed_evidence: list[
+        ProductEvidenceProposalResponse
+    ] = Field(default_factory=list)
 
     @field_validator("reason")
     @classmethod

@@ -1,23 +1,23 @@
-from enum import StrEnum
-
 from dataclasses import dataclass
-
-from backend.domain.hybrid_product_relevance import (
-    HybridProductCandidate,
-)
+from enum import StrEnum
 
 from backend.domain.basket_cost_calculator import (
     BasketRequirement,
-)
-
-from backend.integrations.retailers.models import (
-    RetailerOffer,
 )
 
 from backend.domain.hybrid_product_relevance import (
     HybridProductCandidate,
     HybridProductRelevanceResult,
 )
+
+from backend.domain.product_evidence import (
+    ProductEvidence,
+)
+
+from backend.integrations.retailers.models import (
+    RetailerOffer,
+)
+
 
 class ProductSuitability(StrEnum):
 
@@ -38,6 +38,31 @@ class ProductSuitabilityAssessment:
     suitability: ProductSuitability
 
     reason: str
+
+    proposed_evidence: tuple[ProductEvidence, ...] = ()
+
+    def __post_init__(self) -> None:
+
+        if not isinstance(
+            self.suitability,
+            ProductSuitability,
+        ):
+            raise ValueError(
+                "Invalid product suitability classification"
+            )
+
+        reason = self.reason.strip()
+
+        if not reason:
+            raise ValueError(
+                "Assessment reason cannot be blank"
+            )
+
+        object.__setattr__(
+            self,
+            "reason",
+            reason,
+        )
 
     @property
     def requirement(self) -> BasketRequirement:
@@ -64,29 +89,6 @@ class ProductSuitabilityAssessment:
 
         return self.hybrid_candidate.hybrid_score
 
-    def __post_init__(self):
-
-        if not isinstance(
-            self.suitability,
-            ProductSuitability,
-        ):
-            raise ValueError(
-                "Invalid product suitability classification"
-            )
-
-        reason = self.reason.strip()
-
-        if not reason:
-            raise ValueError(
-                "Assessment reason cannot be blank"
-            )
-
-        object.__setattr__(
-            self,
-            "reason",
-            reason,
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class ProductSuitabilityResult:
@@ -99,43 +101,7 @@ class ProductSuitabilityResult:
 
     model_name: str
 
-    @property
-    def exact_matches(
-        self,
-    ) -> tuple[ProductSuitabilityAssessment, ...]:
-
-        return self.get_assessments_by_suitability(
-            ProductSuitability.EXACT_MATCH
-        )
-
-    @property
-    def potential_substitutes(
-        self,
-    ) -> tuple[ProductSuitabilityAssessment, ...]:
-
-        return self.get_assessments_by_suitability(
-            ProductSuitability.POTENTIAL_SUBSTITUTE
-        )
-
-    @property
-    def incompatible_products(
-        self,
-    ) -> tuple[ProductSuitabilityAssessment, ...]:
-
-        return self.get_assessments_by_suitability(
-            ProductSuitability.INCOMPATIBLE
-        )
-
-    @property
-    def uncertain_products(
-        self,
-    ) -> tuple[ProductSuitabilityAssessment, ...]:
-
-        return self.get_assessments_by_suitability(
-            ProductSuitability.UNCERTAIN
-        )
-
-    def __post_init__(self):
+    def __post_init__(self) -> None:
 
         assessed_candidates = tuple(
             assessment.hybrid_candidate
@@ -177,7 +143,6 @@ class ProductSuitabilityResult:
             model_name,
         )
 
-
     def get_assessments_by_suitability(
         self,
         suitability: ProductSuitability,
@@ -187,4 +152,40 @@ class ProductSuitabilityResult:
             assessment
             for assessment in self.assessments
             if assessment.suitability == suitability
+        )
+
+    @property
+    def exact_matches(
+        self,
+    ) -> tuple[ProductSuitabilityAssessment, ...]:
+
+        return self.get_assessments_by_suitability(
+            ProductSuitability.EXACT_MATCH
+        )
+
+    @property
+    def potential_substitutes(
+        self,
+    ) -> tuple[ProductSuitabilityAssessment, ...]:
+
+        return self.get_assessments_by_suitability(
+            ProductSuitability.POTENTIAL_SUBSTITUTE
+        )
+
+    @property
+    def incompatible_products(
+        self,
+    ) -> tuple[ProductSuitabilityAssessment, ...]:
+
+        return self.get_assessments_by_suitability(
+            ProductSuitability.INCOMPATIBLE
+        )
+
+    @property
+    def uncertain_products(
+        self,
+    ) -> tuple[ProductSuitabilityAssessment, ...]:
+
+        return self.get_assessments_by_suitability(
+            ProductSuitability.UNCERTAIN
         )

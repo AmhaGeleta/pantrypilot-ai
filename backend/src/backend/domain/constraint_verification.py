@@ -124,8 +124,12 @@ def verify_constraint(
     if not isinstance(trusted_evidence, ProductEvidenceSet):
         raise ValueError("Invalid product evidence set")
 
-    evidence = trusted_evidence.get_evidence(
-        constraint.attribute
+    evidence = tuple(
+        record
+        for record in trusted_evidence.get_evidence(
+            constraint.attribute
+        )
+        if record.source != "llm_proposal"
     )
 
     observed_values = {
