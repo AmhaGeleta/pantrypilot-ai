@@ -55,7 +55,7 @@ class IngredientProductSearchService:
         try:
 
             offers = self.provider.search_products(
-                query=query.ingredient_name,
+                query=query.search_term or query.ingredient_name,
                 location_id=location.location_id,
                 limit=limit,
             )

@@ -26,6 +26,161 @@ from backend.services.ingredient_product_search import (
     IngredientProductSearchService,
 )
 
+import pytest
+
+from unittest.mock import Mock
+
+from backend.domain.ingredient_product_search import (
+    IngredientSearchQuery,
+)
+
+from backend.integrations.retailers.base import (
+    RetailerProvider,
+)
+
+from backend.integrations.retailers.models import (
+    RetailerLocation,
+)
+
+from backend.services.ingredient_product_search import (
+    IngredientProductSearchService,
+)
+
+
+def test_default_search_term():
+
+    query = IngredientSearchQuery(
+        ingredient_id=5,
+        ingredient_name="Chickpeas",
+    )
+
+    assert query.search_term is None
+
+
+def test_custom_search_term():
+
+    query = IngredientSearchQuery(
+        ingredient_id=5,
+        ingredient_name="Chickpeas",
+        search_term="Garbanzo Beans",
+    )
+
+    assert query.search_term == "Garbanzo Beans"
+
+
+@pytest.mark.parametrize(
+    "search_term",
+    [
+        " Garbanzo Beans ",
+        "\tGarbanzo Beans\n",
+        "Garbanzo Beans",
+    ],
+)
+def test_search_term_normalization(search_term):
+
+    query = IngredientSearchQuery(
+        ingredient_id=5,
+        ingredient_name="Chickpeas",
+        search_term=search_term,
+    )
+
+    assert query.search_term == "Garbanzo Beans"
+
+
+@pytest.mark.parametrize(
+    "search_term",
+    ["", " ", "\t", "\n"],
+)
+def test_blank_search_term(search_term):
+
+    with pytest.raises(
+        ValueError,
+        match="Search term cannot be blank",
+    ):
+        IngredientSearchQuery(
+            ingredient_id=5,
+            ingredient_name="Chickpeas",
+            search_term=search_term,
+        )
+
+
+@pytest.mark.parametrize(
+    "search_term",
+    [123, True, [], {}],
+)
+def test_invalid_search_term_type(search_term):
+
+    with pytest.raises(
+        ValueError,
+        match="Search term must be a string",
+    ):
+        IngredientSearchQuery(
+            ingredient_id=5,
+            ingredient_name="Chickpeas",
+            search_term=search_term,
+        )
+
+
+@pytest.mark.parametrize(
+    "ingredient_name, search_term, expected_query",
+    [
+        ("Chickpeas", None, "Chickpeas"),
+        ("Chickpeas", "Garbanzo Beans", "Garbanzo Beans"),
+        ("Scallions", "Green Onions", "Green Onions"),
+        ("Eggplant", "Aubergine", "Aubergine"),
+        ("Milk", "  Whole Milk  ", "Whole Milk"),
+    ],
+)
+def test_service_uses_effective_search_term(
+    ingredient_name,
+    search_term,
+    expected_query,
+):
+
+    provider = Mock(spec=RetailerProvider)
+
+    provider.retailer_name = "kroger"
+
+    provider.search_products.return_value = ()
+
+    location = RetailerLocation(
+        retailer="kroger",
+        location_id="100",
+        name="Test Store",
+        postal_code="87111",
+    )
+
+    query = IngredientSearchQuery(
+        ingredient_id=5,
+        ingredient_name=ingredient_name,
+        search_term=search_term,
+    )
+
+    service = IngredientProductSearchService(
+        provider=provider,
+    )
+
+    result = service.search(
+        query=query,
+        location=location,
+        limit=10,
+    )
+
+    provider.search_products.assert_called_once_with(
+        query=expected_query,
+        location_id="100",
+        limit=10,
+    )
+
+    assert result.query is query
+
+    assert result.query.ingredient_id == 5
+
+    assert result.query.ingredient_name == ingredient_name
+
+    assert result.offers == ()
+
+    assert result.failure_reason is None
 
 # ============================================================
 # FIXTURES
