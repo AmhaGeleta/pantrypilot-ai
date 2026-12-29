@@ -16,6 +16,19 @@ from backend.integrations.retailers.models import (
     RetailerOffer,
 )
 
+from backend.domain.ingredient_constraint import (
+    IngredientConstraintSet,
+)
+
+from backend.domain.product_evidence import (
+    ProductEvidenceSet,
+)
+
+from backend.domain.constraint_verification import (
+    ConstraintVerificationResult,
+    verify_ingredient_constraints,
+)
+
 class ProductAcceptanceDecision(StrEnum):
 
     ACCEPTED = "accepted"
@@ -313,3 +326,65 @@ def evaluate_product_acceptance_batch(
         suitability_result=suitability_result,
         results=tuple(results),
     )
+
+
+def evaluate_product_acceptance_with_evidence(
+    assessment: ProductSuitabilityAssessment,
+    constraint_set: IngredientConstraintSet,
+    trusted_evidence: ProductEvidenceSet,
+) -> tuple[
+    ProductAcceptanceResult,
+    tuple[ConstraintVerificationResult, ...],
+]:
+
+    if not isinstance(
+        assessment,
+        ProductSuitabilityAssessment,
+    ):
+        raise ValueError("Invalid product suitability assessment")
+
+    if not isinstance(
+        constraint_set,
+        IngredientConstraintSet,
+    ):
+        raise ValueError("Invalid ingredient constraint set")
+
+    if not isinstance(
+        trusted_evidence,
+        ProductEvidenceSet,
+    ):
+        raise ValueError("Invalid product evidence set")
+
+    if assessment.requirement != constraint_set.requirement:
+
+        raise ValueError(
+            "Constraint set must match the assessment requirement"
+        )
+
+    assessment_product = assessment.offer.product
+
+    evidence_product = trusted_evidence.product
+
+    if (
+        assessment_product.retailer.strip().casefold()
+        != evidence_product.retailer.strip().casefold()
+        or assessment_product.product_id.strip()
+        != evidence_product.product_id.strip()
+    ):
+        raise ValueError(
+            "Evidence must belong to the assessed product"
+        )
+
+    verified, verification_results = (
+        verify_ingredient_constraints(
+            constraint_set=constraint_set,
+            trusted_evidence=trusted_evidence,
+        )
+    )
+
+    acceptance_result = evaluate_product_acceptance(
+        assessment=assessment,
+        mandatory_constraints_verified=verified,
+    )
+
+    return acceptance_result, verification_results
