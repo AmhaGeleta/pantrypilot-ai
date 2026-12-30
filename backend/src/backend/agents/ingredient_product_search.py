@@ -1,29 +1,76 @@
 import json
 
 from dataclasses import replace
+from typing import TypedDict, NotRequired, Literal
+
+from pydantic import BaseModel
+
+from langgraph.graph import StateGraph, START, END
 
 from backend.integrations.llm.base import (
     LLMProvider,
     LLMProviderError,
 )
 
-from typing import TypedDict, NotRequired, Literal
-
-from pydantic import BaseModel
-
-from backend.domain.ingredient_product_search import (
-    IngredientSearchQuery,
-    IngredientProductSearchResult,
+from backend.integrations.embeddings.base import (
+    EmbeddingProviderError,
 )
 
 from backend.integrations.retailers.models import (
     RetailerLocation,
 )
 
-from langgraph.graph import StateGraph, START, END
+from backend.domain.basket_cost_calculator import (
+    BasketRequirement,
+)
+
+from backend.domain.ingredient_product_search import (
+    IngredientSearchQuery,
+    IngredientProductSearchResult,
+)
+
+from backend.domain.ingredient_product_filter import (
+    ProductCandidateFilterResult,
+    filter_product_candidates,
+)
+
+from backend.domain.hybrid_product_relevance import (
+    HybridProductRelevanceResult,
+    evaluate_hybrid_product_relevance,
+)
+
+from backend.domain.product_suitability import (
+    ProductSuitabilityResult,
+)
+
+from backend.domain.ingredient_constraint import (
+    IngredientConstraintSet,
+)
+
+from backend.domain.constraint_verification import (
+    ConstraintVerificationResult,
+)
+
+from backend.domain.product_acceptance_policy import (
+    ProductAcceptanceBatchResult,
+    ProductAcceptanceResult,
+    evaluate_product_acceptance_with_evidence,
+)
 
 from backend.services.ingredient_product_search import (
     IngredientProductSearchService,
+)
+
+from backend.services.semantic_product_relevance import (
+    SemanticProductRelevanceService,
+)
+
+from backend.services.product_suitability import (
+    ProductSuitabilityService,
+)
+
+from backend.services.product_evidence import (
+    collect_product_metadata_evidence,
 )
 
 
@@ -94,12 +141,39 @@ class IngredientProductSearchState(TypedDict):
 
     query: IngredientSearchQuery
 
+    requirement: BasketRequirement
+
+    constraint_set: IngredientConstraintSet
+
     location: RetailerLocation
 
     limit: int
 
     search_result: NotRequired[
         IngredientProductSearchResult
+    ]
+
+    filter_result: NotRequired[
+        ProductCandidateFilterResult | None
+    ]
+
+    hybrid_result: NotRequired[
+        HybridProductRelevanceResult | None
+    ]
+
+    suitability_result: NotRequired[
+        ProductSuitabilityResult | None
+    ]
+
+    acceptance_result: NotRequired[
+        ProductAcceptanceBatchResult | None
+    ]
+
+    verification_results: NotRequired[
+        tuple[
+            tuple[ConstraintVerificationResult, ...],
+            ...
+        ] | None
     ]
 
     attempted_queries: NotRequired[
@@ -110,18 +184,30 @@ class IngredientProductSearchState(TypedDict):
 
     status: NotRequired[
         Literal[
+            "ready_for_filtering",
+            "ready_for_relevance",
             "ready_for_assessment",
+            "ready_for_verification",
             "needs_new_query",
             "search_failed",
             "retry_search",
             "search_exhausted",
             "revision_failed",
+            "relevance_failed",
+            "assessment_failed",
+            "constraints_unconfirmed",
+            "accepted",
+            "approval_required",
+            "no_acceptable_products",
         ]
     ]
+
 
 def build_ingredient_product_search_graph(
     search_service: IngredientProductSearchService,
     llm_provider: LLMProvider,
+    semantic_relevance_service: SemanticProductRelevanceService,
+    suitability_service: ProductSuitabilityService,
     *,
     max_attempts: int = 3,
 ):
@@ -134,11 +220,36 @@ def build_ingredient_product_search_graph(
             "Maximum search attempts must be between 1 and 5"
         )
 
+
     def search_products(
         state: IngredientProductSearchState,
     ):
 
         query = state["query"]
+
+        requirement = state["requirement"]
+
+        if query.ingredient_id != requirement.ingredient_id:
+
+            raise ValueError(
+                "Search query and requirement ingredient IDs must match"
+            )
+
+        constraint_set = state["constraint_set"]
+
+        if constraint_set.requirement != requirement:
+
+            raise ValueError(
+                "Constraint set must match the basket requirement"
+            )
+
+        if not constraint_set.is_confirmed:
+
+            return {
+                "status": "constraints_unconfirmed",
+                "acceptance_result": None,
+                "verification_results": None,
+            }
 
         search_term = (
             query.search_term or query.ingredient_name
@@ -159,11 +270,36 @@ def build_ingredient_product_search_graph(
 
             status = "search_failed"
 
-        elif result.offers:
+        else:
 
-            status = "ready_for_assessment"
+            status = "ready_for_filtering"
 
-        elif len(attempted_queries) >= max_attempts:
+        return {
+            "search_result": result,
+            "filter_result": None,
+            "hybrid_result": None,
+            "suitability_result": None,
+            "acceptance_result": None,
+            "verification_results": None,
+            "attempted_queries": attempted_queries,
+            "status": status,
+        }
+
+
+    def filter_candidates(
+        state: IngredientProductSearchState,
+    ):
+
+        result = filter_product_candidates(
+            search_result=state["search_result"],
+            requirement=state["requirement"],
+        )
+
+        if result.eligible_offers:
+
+            status = "ready_for_relevance"
+
+        elif len(state["attempted_queries"]) >= max_attempts:
 
             status = "search_exhausted"
 
@@ -172,8 +308,129 @@ def build_ingredient_product_search_graph(
             status = "needs_new_query"
 
         return {
-            "search_result": result,
-            "attempted_queries": attempted_queries,
+            "filter_result": result,
+            "status": status,
+        }
+
+
+    def score_candidates(
+        state: IngredientProductSearchState,
+    ):
+
+        filter_result = state["filter_result"]
+
+        assert filter_result is not None
+
+        try:
+
+            semantic_result = semantic_relevance_service.score(
+                filter_result=filter_result,
+            )
+
+        except EmbeddingProviderError:
+
+            return {
+                "hybrid_result": None,
+                "status": "relevance_failed",
+            }
+
+        hybrid_result = evaluate_hybrid_product_relevance(
+            semantic_result=semantic_result,
+        )
+
+        return {
+            "hybrid_result": hybrid_result,
+            "status": "ready_for_assessment",
+        }
+
+
+    def assess_candidates(
+        state: IngredientProductSearchState,
+    ):
+
+        hybrid_result = state["hybrid_result"]
+
+        assert hybrid_result is not None
+
+        try:
+
+            suitability_result = suitability_service.assess(
+                hybrid_result=hybrid_result,
+            )
+
+        except LLMProviderError:
+
+            return {
+                "suitability_result": None,
+                "status": "assessment_failed",
+            }
+
+        return {
+            "suitability_result": suitability_result,
+            "status": "ready_for_verification",
+        }
+
+
+    def verify_and_accept_candidates(
+        state: IngredientProductSearchState,
+    ):
+
+        suitability_result = state["suitability_result"]
+
+        assert suitability_result is not None
+
+        constraint_set = state["constraint_set"]
+
+        acceptance_results: list[
+            ProductAcceptanceResult
+        ] = []
+
+        verification_results: list[
+            tuple[ConstraintVerificationResult, ...]
+        ] = []
+
+        for assessment in suitability_result.assessments:
+
+            trusted_evidence = (
+                collect_product_metadata_evidence(
+                    offer=assessment.offer,
+                )
+            )
+
+            acceptance, verification = (
+                evaluate_product_acceptance_with_evidence(
+                    assessment=assessment,
+                    constraint_set=constraint_set,
+                    trusted_evidence=trusted_evidence,
+                )
+            )
+
+            acceptance_results.append(acceptance)
+
+            verification_results.append(verification)
+
+        batch_result = ProductAcceptanceBatchResult(
+            suitability_result=suitability_result,
+            results=tuple(acceptance_results),
+        )
+
+        if batch_result.accepted_results:
+
+            status = "accepted"
+
+        elif batch_result.approval_required_results:
+
+            status = "approval_required"
+
+        else:
+
+            status = "no_acceptable_products"
+
+        return {
+            "acceptance_result": batch_result,
+            "verification_results": tuple(
+                verification_results
+            ),
             "status": status,
         }
 
@@ -184,10 +441,26 @@ def build_ingredient_product_search_graph(
 
         query = state["query"]
 
+        search_result = state["search_result"]
+
+        filter_result = state["filter_result"]
+
+        assert filter_result is not None
+
+        search_outcome = (
+            "No products passed candidate filtering"
+            if search_result.offers
+            else "No products found"
+        )
+
         payload = {
             "ingredient_name": query.ingredient_name,
             "attempted_queries": state["attempted_queries"],
-            "search_outcome": "No products found",
+            "search_outcome": search_outcome,
+            "exclusion_reasons": sorted({
+                candidate.reason
+                for candidate in filter_result.excluded_candidates
+            }),
         }
 
         try:
@@ -256,11 +529,48 @@ def build_ingredient_product_search_graph(
 
     def route_after_search(
         state: IngredientProductSearchState,
-    ) -> Literal["revise", "finish"]:
+    ) -> Literal["filter", "finish"]:
+
+        if state["status"] == "ready_for_filtering":
+
+            return "filter"
+
+        return "finish"
+
+
+    def route_after_filter(
+        state: IngredientProductSearchState,
+    ) -> Literal["score", "revise", "finish"]:
+
+        if state["status"] == "ready_for_relevance":
+
+            return "score"
 
         if state["status"] == "needs_new_query":
 
             return "revise"
+
+        return "finish"
+
+
+    def route_after_scoring(
+        state: IngredientProductSearchState,
+    ) -> Literal["assess", "finish"]:
+
+        if state["status"] == "ready_for_assessment":
+
+            return "assess"
+
+        return "finish"
+
+
+    def route_after_assessment(
+        state: IngredientProductSearchState,
+    ) -> Literal["verify", "finish"]:
+
+        if state["status"] == "ready_for_verification":
+
+            return "verify"
 
         return "finish"
 
@@ -280,15 +590,39 @@ def build_ingredient_product_search_graph(
         IngredientProductSearchState,
     )
 
+    # Register nodes
+
     builder.add_node(
         "search_products",
         search_products,
     )
 
     builder.add_node(
+        "filter_candidates",
+        filter_candidates,
+    )
+
+    builder.add_node(
+        "score_candidates",
+        score_candidates,
+    )
+
+    builder.add_node(
+        "assess_candidates",
+        assess_candidates,
+    )
+
+    builder.add_node(
+        "verify_and_accept_candidates",
+        verify_and_accept_candidates,
+    )
+
+    builder.add_node(
         "revise_query",
         revise_query,
     )
+
+    # Define graph edges
 
     builder.add_edge(
         START,
@@ -299,7 +633,35 @@ def build_ingredient_product_search_graph(
         "search_products",
         route_after_search,
         {
+            "filter": "filter_candidates",
+            "finish": END,
+        },
+    )
+
+    builder.add_conditional_edges(
+        "filter_candidates",
+        route_after_filter,
+        {
+            "score": "score_candidates",
             "revise": "revise_query",
+            "finish": END,
+        },
+    )
+
+    builder.add_conditional_edges(
+        "score_candidates",
+        route_after_scoring,
+        {
+            "assess": "assess_candidates",
+            "finish": END,
+        },
+    )
+
+    builder.add_conditional_edges(
+        "assess_candidates",
+        route_after_assessment,
+        {
+            "verify": "verify_and_accept_candidates",
             "finish": END,
         },
     )
@@ -311,6 +673,11 @@ def build_ingredient_product_search_graph(
             "search": "search_products",
             "finish": END,
         },
+    )
+
+    builder.add_edge(
+        "verify_and_accept_candidates",
+        END,
     )
 
     return builder.compile()
