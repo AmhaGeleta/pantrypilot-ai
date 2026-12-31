@@ -20,9 +20,11 @@ from backend.domain.ingredient_constraint import (
     IngredientConstraint,
     IngredientConstraintSet,
 )
+
 from backend.domain.constraint_verification import (
     ConstraintVerificationStatus,
 )
+
 from backend.domain.product_acceptance_policy import (
     ProductAcceptanceDecision,
 )
@@ -73,7 +75,9 @@ from backend.services.product_suitability import (
 )
 
 
+# ============================================================
 # Fixtures
+# ============================================================
 
 
 @pytest.fixture
@@ -91,7 +95,16 @@ def provider():
 @pytest.fixture
 def llm_provider():
 
-    return Mock(spec=LLMProvider)
+    provider = Mock(spec=LLMProvider)
+
+    provider.generate_structured.return_value = (
+        SearchRevisionResponse(
+            search_term=None,
+            reason="No reasonable alternative found",
+        )
+    )
+
+    return provider
 
 
 @pytest.fixture
@@ -151,8 +164,8 @@ def assessment_llm_provider():
             assessments=[
                 {
                     "candidate_id": candidate["candidate_id"],
-                    "suitability": "uncertain",
-                    "reason": "Simulated assessment",
+                    "suitability": "exact_match",
+                    "reason": "Simulated exact match",
                     "proposed_evidence": [],
                 }
                 for candidate in payload["candidates"]
@@ -193,7 +206,12 @@ def initial_state():
         "requirement": requirement,
         "constraint_set": IngredientConstraintSet(
             requirement=requirement,
-            constraints=(),
+            constraints=(
+                IngredientConstraint(
+                    attribute="package_size",
+                    expected_value="500 g",
+                ),
+            ),
             is_confirmed=True,
         ),
         "location": RetailerLocation(
@@ -247,7 +265,61 @@ def graph(
     )
 
 
+# ============================================================
+# Test helpers
+# ============================================================
+
+
+def assessment_response(
+    suitability="exact_match",
+    *,
+    candidate_id=1,
+    reason="Simulated assessment",
+    proposed_evidence=None,
+):
+
+    return ProductSuitabilityBatchResponse(
+        assessments=[
+            {
+                "candidate_id": candidate_id,
+                "suitability": suitability,
+                "reason": reason,
+                "proposed_evidence": (
+                    proposed_evidence
+                    if proposed_evidence is not None
+                    else []
+                ),
+            }
+        ],
+    )
+
+
+def set_assessment(
+    assessment_llm_provider,
+    suitability,
+    **kwargs,
+):
+
+    assessment_llm_provider.generate_structured.side_effect = None
+
+    assessment_llm_provider.generate_structured.return_value = (
+        assessment_response(
+            suitability,
+            **kwargs,
+        )
+    )
+
+
+def assert_no_acceptance(result):
+
+    assert result["acceptance_result"] is None
+
+    assert result["verification_results"] is None
+
+
+# ============================================================
 # Search and query revision tests
+# ============================================================
 
 
 def test_successful_initial_search(
@@ -259,20 +331,24 @@ def test_successful_initial_search(
     eligible_offer,
 ):
 
-    offer = eligible_offer
-
-    provider.search_products.return_value = (offer,)
+    provider.search_products.return_value = (
+        eligible_offer,
+    )
 
     result = graph.invoke(initial_state)
 
-    assert result["status"] == "no_acceptable_products"
+    assert result["status"] == "accepted"
 
-    assert result["search_result"].offers == (offer,)
+    assert result["search_result"].offers == (
+        eligible_offer,
+    )
 
-    assert result["attempted_queries"] == ("Chickpeas",)
+    assert result["attempted_queries"] == (
+        "Chickpeas",
+    )
 
     assert result["filter_result"].eligible_offers == (
-        offer,
+        eligible_offer,
     )
 
     assert result["filter_result"].excluded_candidates == ()
@@ -280,6 +356,10 @@ def test_successful_initial_search(
     assert result["hybrid_result"] is not None
 
     assert result["suitability_result"] is not None
+
+    assert result["acceptance_result"].accepted_offers == (
+        eligible_offer,
+    )
 
     provider.search_products.assert_called_once_with(
         query="Chickpeas",
@@ -301,11 +381,9 @@ def test_successful_revised_search(
     eligible_offer,
 ):
 
-    offer = eligible_offer
-
     provider.search_products.side_effect = [
         (),
-        (offer,),
+        (eligible_offer,),
     ]
 
     llm_provider.generate_structured.return_value = (
@@ -317,7 +395,7 @@ def test_successful_revised_search(
 
     result = graph.invoke(initial_state)
 
-    assert result["status"] == "no_acceptable_products"
+    assert result["status"] == "accepted"
 
     assert result["query"].ingredient_id == 5
 
@@ -330,10 +408,12 @@ def test_successful_revised_search(
         "Garbanzo Beans",
     )
 
-    assert result["search_result"].offers == (offer,)
+    assert result["search_result"].offers == (
+        eligible_offer,
+    )
 
     assert result["filter_result"].eligible_offers == (
-        offer,
+        eligible_offer,
     )
 
     assert result["hybrid_result"] is not None
@@ -342,6 +422,10 @@ def test_successful_revised_search(
 
     assert result["revision_reason"] == (
         "Equivalent ingredient name"
+    )
+
+    assert result["acceptance_result"].accepted_offers == (
+        eligible_offer,
     )
 
     assert provider.search_products.call_args_list == [
@@ -363,10 +447,7 @@ def test_successful_revised_search(
         llm_provider.generate_structured.call_args.kwargs
     )
 
-    assert (
-        arguments["response_model"]
-        is SearchRevisionResponse
-    )
+    assert arguments["response_model"] is SearchRevisionResponse
 
     payload = json.loads(arguments["input_text"])
 
@@ -377,6 +458,15 @@ def test_successful_revised_search(
     assert payload["search_outcome"] == "No products found"
 
     assert payload["exclusion_reasons"] == []
+
+    assert payload["mandatory_constraints"] == [
+        {
+            "attribute": "package_size",
+            "expected_value": "500 g",
+        }
+    ]
+
+    assert "rejected_products" not in payload
 
     assessment_llm_provider.generate_structured.assert_called_once()
 
@@ -434,8 +524,6 @@ def test_maximum_attempts_reached(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "search_exhausted"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
     assert result["attempted_queries"] == (
         "Chickpeas",
@@ -446,6 +534,8 @@ def test_maximum_attempts_reached(
     assert result["hybrid_result"] is None
 
     assert result["suitability_result"] is None
+
+    assert_no_acceptance(result)
 
     assert provider.search_products.call_count == 3
 
@@ -474,8 +564,6 @@ def test_single_attempt_limit(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "search_exhausted"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
     assert provider.search_products.call_count == 1
 
@@ -524,18 +612,9 @@ def test_llm_abstains(
     initial_state,
 ):
 
-    llm_provider.generate_structured.return_value = (
-        SearchRevisionResponse(
-            search_term=None,
-            reason="No reasonable alternative found",
-        )
-    )
-
     result = graph.invoke(initial_state)
 
     assert result["status"] == "search_exhausted"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
     assert result["revision_reason"] == (
         "No reasonable alternative found"
@@ -573,14 +652,14 @@ def test_repeated_search_term(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "search_exhausted"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
     assert result["revision_reason"] == (
         "LLM proposed a previously attempted search term"
     )
 
-    assert result["attempted_queries"] == ("Chickpeas",)
+    assert result["attempted_queries"] == (
+        "Chickpeas",
+    )
 
     assert provider.search_products.call_count == 1
 
@@ -609,8 +688,6 @@ def test_duplicate_internal_whitespace(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "search_exhausted"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
     assert provider.search_products.call_count == 1
 
@@ -637,8 +714,6 @@ def test_blank_revised_search_term(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "revision_failed"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
     assert result["revision_reason"] == (
         "LLM returned a blank search term"
@@ -662,18 +737,16 @@ def test_retailer_api_failure(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "search_failed"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
-    assert result["search_result"].failure_reason == (
-        "HTTP 503"
-    )
+    assert result["search_result"].failure_reason == "HTTP 503"
 
     assert result["filter_result"] is None
 
     assert result["hybrid_result"] is None
 
     assert result["suitability_result"] is None
+
+    assert_no_acceptance(result)
 
     assert provider.search_products.call_count == 1
 
@@ -697,14 +770,14 @@ def test_llm_api_failure(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "revision_failed"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
     assert result["revision_reason"] == (
         "LLM query revision failed"
     )
 
     assert result["suitability_result"] is None
+
+    assert_no_acceptance(result)
 
     assert provider.search_products.call_count == 1
 
@@ -749,7 +822,9 @@ def test_unexpected_llm_error_propagates(
         graph.invoke(initial_state)
 
 
-# Product filtering integration tests
+# ============================================================
+# Candidate filtering tests
+# ============================================================
 
 
 def test_filter_mixed_product_offers(
@@ -774,7 +849,7 @@ def test_filter_mixed_product_offers(
 
     filter_result = result["filter_result"]
 
-    assert result["status"] == "no_acceptable_products"
+    assert result["status"] == "accepted"
 
     assert filter_result.eligible_offers == (
         eligible_offer,
@@ -790,9 +865,7 @@ def test_filter_mixed_product_offers(
         "Product is out of stock"
     )
 
-    assert len(
-        result["suitability_result"].assessments
-    ) == 1
+    assert len(result["suitability_result"].assessments) == 1
 
     assert provider.search_products.call_count == 1
 
@@ -827,7 +900,7 @@ def test_revise_query_when_all_offers_excluded(
 
     result = graph.invoke(initial_state)
 
-    assert result["status"] == "no_acceptable_products"
+    assert result["status"] == "accepted"
 
     assert result["attempted_queries"] == (
         "Chickpeas",
@@ -861,6 +934,8 @@ def test_revise_query_when_all_offers_excluded(
         "Price or package size unavailable",
     ]
 
+    assert "rejected_products" not in payload
+
 
 def test_filtering_respects_maximum_attempts(
     search_service,
@@ -893,14 +968,10 @@ def test_filtering_respects_maximum_attempts(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "search_exhausted"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
     assert result["filter_result"].eligible_offers == ()
 
-    assert len(
-        result["filter_result"].excluded_candidates
-    ) == 1
+    assert len(result["filter_result"].excluded_candidates) == 1
 
     assert result["attempted_queries"] == (
         "Chickpeas",
@@ -909,6 +980,8 @@ def test_filtering_respects_maximum_attempts(
     assert result["hybrid_result"] is None
 
     assert result["suitability_result"] is None
+
+    assert_no_acceptance(result)
 
     assert provider.search_products.call_count == 1
 
@@ -946,8 +1019,6 @@ def test_filter_result_cleared_after_failed_retry(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "search_failed"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
     assert result["filter_result"] is None
 
@@ -955,9 +1026,9 @@ def test_filter_result_cleared_after_failed_retry(
 
     assert result["suitability_result"] is None
 
-    assert result["search_result"].failure_reason == (
-        "HTTP 503"
-    )
+    assert_no_acceptance(result)
+
+    assert result["search_result"].failure_reason == "HTTP 503"
 
     assert result["attempted_queries"] == (
         "Chickpeas",
@@ -999,13 +1070,16 @@ def test_requirement_ingredient_id_mismatch(
     llm_provider.generate_structured.assert_not_called()
 
 
-# Hybrid relevance scoring integration tests
+# ============================================================
+# Hybrid relevance scoring tests
+# ============================================================
 
 
 def test_hybrid_relevance_ranking(
     graph,
     provider,
     embedding_provider,
+    assessment_llm_provider,
     initial_state,
     eligible_offer,
 ):
@@ -1033,9 +1107,30 @@ def test_hybrid_relevance_ranking(
         (1.0, 0.0),
     )
 
+    assessment_llm_provider.generate_structured.side_effect = None
+
+    assessment_llm_provider.generate_structured.return_value = (
+        ProductSuitabilityBatchResponse(
+            assessments=[
+                {
+                    "candidate_id": 1,
+                    "suitability": "exact_match",
+                    "reason": "Correct ingredient",
+                    "proposed_evidence": [],
+                },
+                {
+                    "candidate_id": 2,
+                    "suitability": "incompatible",
+                    "reason": "Different product",
+                    "proposed_evidence": [],
+                },
+            ],
+        )
+    )
+
     result = graph.invoke(initial_state)
 
-    assert result["status"] == "no_acceptable_products"
+    assert result["status"] == "accepted"
 
     hybrid_result = result["hybrid_result"]
 
@@ -1049,29 +1144,17 @@ def test_hybrid_relevance_ranking(
 
     assert candidates[1].offer == unrelated_offer
 
-    assert candidates[0].lexical_score == pytest.approx(
-        1.0
-    )
+    assert candidates[0].lexical_score == pytest.approx(1.0)
 
-    assert candidates[0].semantic_score == pytest.approx(
-        1.0
-    )
+    assert candidates[0].semantic_score == pytest.approx(1.0)
 
-    assert candidates[0].hybrid_score == pytest.approx(
-        1.0
-    )
+    assert candidates[0].hybrid_score == pytest.approx(1.0)
 
-    assert candidates[1].lexical_score == pytest.approx(
-        0.0
-    )
+    assert candidates[1].lexical_score == pytest.approx(0.0)
 
-    assert candidates[1].semantic_score == pytest.approx(
-        0.0
-    )
+    assert candidates[1].semantic_score == pytest.approx(0.0)
 
-    assert candidates[1].hybrid_score == pytest.approx(
-        0.35
-    )
+    assert candidates[1].hybrid_score == pytest.approx(0.35)
 
     embedding_provider.embed.assert_called_once_with(
         [
@@ -1079,6 +1162,10 @@ def test_hybrid_relevance_ranking(
             "Chocolate Milk",
             "Chickpeas",
         ]
+    )
+
+    assert result["acceptance_result"].accepted_offers == (
+        eligible_offer,
     )
 
 
@@ -1114,7 +1201,7 @@ def test_revised_search_preserves_original_scoring_context(
 
     result = graph.invoke(initial_state)
 
-    assert result["status"] == "no_acceptable_products"
+    assert result["status"] == "accepted"
 
     assert result["query"].ingredient_name == "Chickpeas"
 
@@ -1136,13 +1223,11 @@ def test_revised_search_preserves_original_scoring_context(
         .call_args.kwargs["input_text"]
     )
 
-    assert assessment_payload["ingredient_name"] == (
-        "Chickpeas"
-    )
+    assert assessment_payload["ingredient_name"] == "Chickpeas"
 
-    assert assessment_payload["candidates"][0][
-        "product_name"
-    ] == "Garbanzo Beans"
+    assert assessment_payload["candidates"][0]["product_name"] == (
+        "Garbanzo Beans"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1173,13 +1258,6 @@ def test_unsuccessful_search_skips_embeddings(
 
     provider.search_products.side_effect = retailer_error
 
-    llm_provider.generate_structured.return_value = (
-        SearchRevisionResponse(
-            search_term=None,
-            reason="No alternative available",
-        )
-    )
-
     result = graph.invoke(initial_state)
 
     assert result["status"] == expected_status
@@ -1187,6 +1265,8 @@ def test_unsuccessful_search_skips_embeddings(
     assert result["hybrid_result"] is None
 
     assert result["suitability_result"] is None
+
+    assert_no_acceptance(result)
 
     embedding_provider.embed.assert_not_called()
 
@@ -1216,12 +1296,12 @@ def test_embedding_provider_failure(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "relevance_failed"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
     assert result["hybrid_result"] is None
 
     assert result["suitability_result"] is None
+
+    assert_no_acceptance(result)
 
     assert provider.search_products.call_count == 1
 
@@ -1256,7 +1336,9 @@ def test_unexpected_embedding_error_propagates(
         graph.invoke(initial_state)
 
 
-# Product suitability assessment integration tests
+# ============================================================
+# Product suitability assessment tests
+# ============================================================
 
 
 def test_successful_suitability_assessment(
@@ -1267,30 +1349,14 @@ def test_successful_suitability_assessment(
     eligible_offer,
 ):
 
-    initial_state["constraint_set"] = replace(
-        initial_state["constraint_set"],
-        constraints=(
-            IngredientConstraint("product_name", "chickpeas"),
-        ),
-    )
-
     provider.search_products.return_value = (
         eligible_offer,
     )
 
-    assessment_llm_provider.generate_structured.side_effect = None
-
-    assessment_llm_provider.generate_structured.return_value = (
-        ProductSuitabilityBatchResponse(
-            assessments=[
-                {
-                    "candidate_id": 1,
-                    "suitability": "exact_match",
-                    "reason": "The product matches the ingredient",
-                    "proposed_evidence": [],
-                }
-            ],
-        )
+    set_assessment(
+        assessment_llm_provider,
+        "exact_match",
+        reason="The product matches the ingredient",
     )
 
     result = graph.invoke(initial_state)
@@ -1349,37 +1415,32 @@ def test_suitability_preserves_proposed_evidence(
     eligible_offer,
 ):
 
-    initial_state["constraint_set"] = replace(
-        initial_state["constraint_set"],
-        constraints=(
-            IngredientConstraint("product_name", "chickpeas"),
-        ),
-    )
-
     provider.search_products.return_value = (
         eligible_offer,
     )
 
-    assessment_llm_provider.generate_structured.side_effect = None
+    initial_state["constraint_set"] = replace(
+        initial_state["constraint_set"],
+        constraints=(
+            IngredientConstraint(
+                "product_name",
+                "chickpeas",
+            ),
+        ),
+    )
 
-    assessment_llm_provider.generate_structured.return_value = (
-        ProductSuitabilityBatchResponse(
-            assessments=[
-                {
-                    "candidate_id": 1,
-                    "suitability": "exact_match",
-                    "reason": "The product name matches",
-                    "proposed_evidence": [
-                        {
-                            "attribute": "product_name",
-                            "observed_value": "chickpeas",
-                            "source_field": "product_name",
-                            "evidence_text": "Chickpeas",
-                        }
-                    ],
-                }
-            ],
-        )
+    set_assessment(
+        assessment_llm_provider,
+        "exact_match",
+        reason="The product name matches",
+        proposed_evidence=[
+            {
+                "attribute": "product_name",
+                "observed_value": "chickpeas",
+                "source_field": "product_name",
+                "evidence_text": "Chickpeas",
+            }
+        ],
     )
 
     result = graph.invoke(initial_state)
@@ -1402,13 +1463,9 @@ def test_suitability_preserves_proposed_evidence(
 
     assert evidence.evidence_text == "Chickpeas"
 
-    assert evidence.retailer == (
-        eligible_offer.product.retailer
-    )
+    assert evidence.retailer == eligible_offer.product.retailer
 
-    assert evidence.product_id == (
-        eligible_offer.product.product_id
-    )
+    assert evidence.product_id == eligible_offer.product.product_id
 
     assert evidence.source_reference == (
         f"{eligible_offer.product.product_id}:product_name"
@@ -1437,14 +1494,14 @@ def test_suitability_provider_failure(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "assessment_failed"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
     assert result["suitability_result"] is None
 
     assert result["hybrid_result"] is not None
 
     assert result["filter_result"] is not None
+
+    assert_no_acceptance(result)
 
     assert provider.search_products.call_count == 1
 
@@ -1456,6 +1513,7 @@ def test_suitability_provider_failure(
 def test_incompatible_product_assessment(
     graph,
     provider,
+    llm_provider,
     assessment_llm_provider,
     initial_state,
     eligible_offer,
@@ -1473,19 +1531,10 @@ def test_incompatible_product_assessment(
         incompatible_offer,
     )
 
-    assessment_llm_provider.generate_structured.side_effect = None
-
-    assessment_llm_provider.generate_structured.return_value = (
-        ProductSuitabilityBatchResponse(
-            assessments=[
-                {
-                    "candidate_id": 1,
-                    "suitability": "incompatible",
-                    "reason": "Different product form",
-                    "proposed_evidence": [],
-                }
-            ],
-        )
+    set_assessment(
+        assessment_llm_provider,
+        "incompatible",
+        reason="Different product form",
     )
 
     result = graph.invoke(initial_state)
@@ -1496,14 +1545,16 @@ def test_incompatible_product_assessment(
 
     assert suitability_result.exact_matches == ()
 
-    assert len(
-        suitability_result.incompatible_products
-    ) == 1
+    assert len(suitability_result.incompatible_products) == 1
 
     assert (
         suitability_result.incompatible_products[0].offer
         == incompatible_offer
     )
+
+    assert len(result["acceptance_result"].rejected_results) == 1
+
+    llm_provider.generate_structured.assert_called_once()
 
 
 def test_invalid_assessment_candidate_id(
@@ -1518,30 +1569,22 @@ def test_invalid_assessment_candidate_id(
         eligible_offer,
     )
 
-    assessment_llm_provider.generate_structured.side_effect = None
-
-    assessment_llm_provider.generate_structured.return_value = (
-        ProductSuitabilityBatchResponse(
-            assessments=[
-                {
-                    "candidate_id": 99,
-                    "suitability": "exact_match",
-                    "reason": "Invalid candidate identifier",
-                    "proposed_evidence": [],
-                }
-            ],
-        )
+    set_assessment(
+        assessment_llm_provider,
+        "exact_match",
+        candidate_id=99,
+        reason="Invalid candidate identifier",
     )
 
     result = graph.invoke(initial_state)
 
     assert result["status"] == "assessment_failed"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
 
     assert result["suitability_result"] is None
 
     assert result["hybrid_result"] is not None
+
+    assert_no_acceptance(result)
 
     assert provider.search_products.call_count == 1
 
@@ -1572,7 +1615,9 @@ def test_unexpected_assessment_error_propagates(
         graph.invoke(initial_state)
 
 
-# Deterministic constraint verification and acceptance tests
+# ============================================================
+# Constraint verification and acceptance tests
+# ============================================================
 
 
 def test_unconfirmed_constraints_skip_external_calls(
@@ -1583,6 +1628,7 @@ def test_unconfirmed_constraints_skip_external_calls(
     assessment_llm_provider,
     initial_state,
 ):
+
     initial_state["constraint_set"] = replace(
         initial_state["constraint_set"],
         is_confirmed=False,
@@ -1591,13 +1637,17 @@ def test_unconfirmed_constraints_skip_external_calls(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "constraints_unconfirmed"
-    assert result["acceptance_result"] is None
-    assert result["verification_results"] is None
+
+    assert_no_acceptance(result)
+
     assert not result.get("attempted_queries")
 
     provider.search_products.assert_not_called()
+
     llm_provider.generate_structured.assert_not_called()
+
     embedding_provider.embed.assert_not_called()
+
     assessment_llm_provider.generate_structured.assert_not_called()
 
 
@@ -1609,8 +1659,7 @@ def test_constraint_set_requirement_mismatch(
     assessment_llm_provider,
     initial_state,
 ):
-    # Keep the ingredient ID the same so only the constraint-set
-    # requirement validation is exercised.
+
     different_requirement = replace(
         initial_state["requirement"],
         quantity=Decimal("1000"),
@@ -1625,11 +1674,15 @@ def test_constraint_set_requirement_mismatch(
         ValueError,
         match="Constraint set must match the basket requirement",
     ):
+
         graph.invoke(initial_state)
 
     provider.search_products.assert_not_called()
+
     llm_provider.generate_structured.assert_not_called()
+
     embedding_provider.embed.assert_not_called()
+
     assessment_llm_provider.generate_structured.assert_not_called()
 
 
@@ -1734,6 +1787,7 @@ def test_evidence_based_acceptance(
     expected_decision,
     expected_status,
 ):
+
     constraint = IngredientConstraint(
         attribute=attribute,
         expected_value=expected_value,
@@ -1744,20 +1798,13 @@ def test_evidence_based_acceptance(
         constraints=(constraint,),
     )
 
-    provider.search_products.return_value = (eligible_offer,)
+    provider.search_products.return_value = (
+        eligible_offer,
+    )
 
-    assessment_llm_provider.generate_structured.side_effect = None
-    assessment_llm_provider.generate_structured.return_value = (
-        ProductSuitabilityBatchResponse(
-            assessments=[
-                {
-                    "candidate_id": 1,
-                    "suitability": suitability,
-                    "reason": "Simulated suitability assessment",
-                    "proposed_evidence": [],
-                }
-            ],
-        )
+    set_assessment(
+        assessment_llm_provider,
+        suitability,
     )
 
     result = graph.invoke(initial_state)
@@ -1765,14 +1812,21 @@ def test_evidence_based_acceptance(
     assert result["status"] == expected_status
 
     batch = result["acceptance_result"]
+
     assert batch.suitability_result == result["suitability_result"]
+
     assert len(batch.results) == 1
 
     acceptance = batch.results[0]
+
     assert acceptance.offer == eligible_offer
+
     assert acceptance.requirement == initial_state["requirement"]
+
     assert acceptance.suitability == ProductSuitability(suitability)
+
     assert acceptance.decision == expected_decision
+
     assert acceptance.reason
 
     assert batch.accepted_results == (
@@ -1780,16 +1834,19 @@ def test_evidence_based_acceptance(
         if expected_decision == ProductAcceptanceDecision.ACCEPTED
         else ()
     )
+
     assert batch.approval_required_results == (
         (acceptance,)
         if expected_decision == ProductAcceptanceDecision.REQUIRES_APPROVAL
         else ()
     )
+
     assert batch.rejected_results == (
         (acceptance,)
         if expected_decision == ProductAcceptanceDecision.REJECTED
         else ()
     )
+
     assert batch.accepted_offers == (
         (eligible_offer,)
         if expected_decision == ProductAcceptanceDecision.ACCEPTED
@@ -1797,62 +1854,93 @@ def test_evidence_based_acceptance(
     )
 
     verification_results = result["verification_results"]
+
     assert len(verification_results) == 1
+
     assert len(verification_results[0]) == 1
+
     assert verification_results[0][0].constraint == constraint
+
     assert verification_results[0][0].status == expected_verification
 
     provider.search_products.assert_called_once()
+
     embedding_provider.embed.assert_called_once()
+
     assessment_llm_provider.generate_structured.assert_called_once()
-    llm_provider.generate_structured.assert_not_called()
+
+    if expected_decision == ProductAcceptanceDecision.REJECTED:
+
+        llm_provider.generate_structured.assert_called_once()
+
+    else:
+
+        llm_provider.generate_structured.assert_not_called()
 
 
 def test_multiple_constraints_require_all_to_be_satisfied(
     graph,
     provider,
+    llm_provider,
     assessment_llm_provider,
     initial_state,
     eligible_offer,
 ):
+
     constraints = (
-        IngredientConstraint("product_name", "chickpeas"),
-        IngredientConstraint("package_size", "1 kg"),
-        IngredientConstraint("brand", "test brand"),
+        IngredientConstraint(
+            "product_name",
+            "chickpeas",
+        ),
+        IngredientConstraint(
+            "package_size",
+            "1 kg",
+        ),
+        IngredientConstraint(
+            "brand",
+            "test brand",
+        ),
     )
+
     initial_state["constraint_set"] = replace(
         initial_state["constraint_set"],
         constraints=constraints,
     )
-    provider.search_products.return_value = (eligible_offer,)
 
-    assessment_llm_provider.generate_structured.side_effect = None
-    assessment_llm_provider.generate_structured.return_value = (
-        ProductSuitabilityBatchResponse(
-            assessments=[
-                {
-                    "candidate_id": 1,
-                    "suitability": "exact_match",
-                    "reason": "Simulated exact match",
-                    "proposed_evidence": [],
-                }
-            ],
-        )
+    provider.search_products.return_value = (
+        eligible_offer,
+    )
+
+    set_assessment(
+        assessment_llm_provider,
+        "exact_match",
     )
 
     result = graph.invoke(initial_state)
 
     assert result["status"] == "no_acceptable_products"
+
     assert result["acceptance_result"].accepted_offers == ()
+
     assert len(result["acceptance_result"].rejected_results) == 1
 
     verification = result["verification_results"][0]
-    assert tuple(item.constraint for item in verification) == constraints
-    assert tuple(item.status for item in verification) == (
+
+    assert tuple(
+        item.constraint
+        for item in verification
+    ) == constraints
+
+    assert tuple(
+        item.status
+        for item in verification
+    ) == (
         ConstraintVerificationStatus.SATISFIED,
         ConstraintVerificationStatus.VIOLATED,
         ConstraintVerificationStatus.UNVERIFIED,
     )
+
+    llm_provider.generate_structured.assert_called_once()
 
 
 def test_llm_evidence_proposal_cannot_authorize_acceptance(
@@ -1863,53 +1951,58 @@ def test_llm_evidence_proposal_cannot_authorize_acceptance(
     initial_state,
     eligible_offer,
 ):
+
     initial_state["constraint_set"] = replace(
         initial_state["constraint_set"],
         constraints=(
-            IngredientConstraint("product_type", "chickpeas"),
+            IngredientConstraint(
+                "product_type",
+                "chickpeas",
+            ),
         ),
     )
 
-    provider.search_products.return_value = (eligible_offer,)
+    provider.search_products.return_value = (
+        eligible_offer,
+    )
 
-    assessment_llm_provider.generate_structured.side_effect = None
-    assessment_llm_provider.generate_structured.return_value = (
-        ProductSuitabilityBatchResponse(
-            assessments=[
-                {
-                    "candidate_id": 1,
-                    "suitability": "exact_match",
-                    "reason": "Product name matches",
-                    "proposed_evidence": [
-                        {
-                            "attribute": "product_type",
-                            "observed_value": "chickpeas",
-                            "source_field": "product_name",
-                            "evidence_text": "Chickpeas",
-                        }
-                    ],
-                }
-            ],
-        )
+    set_assessment(
+        assessment_llm_provider,
+        "exact_match",
+        proposed_evidence=[
+            {
+                "attribute": "product_type",
+                "observed_value": "chickpeas",
+                "source_field": "product_name",
+                "evidence_text": "Chickpeas",
+            }
+        ],
     )
 
     result = graph.invoke(initial_state)
 
     assessment = result["suitability_result"].assessments[0]
+
     assert assessment.suitability == ProductSuitability.EXACT_MATCH
+
     assert len(assessment.proposed_evidence) == 1
+
     assert assessment.proposed_evidence[0].source == "llm_proposal"
 
     assert result["status"] == "no_acceptable_products"
+
     assert result["acceptance_result"].accepted_offers == ()
+
     assert len(result["acceptance_result"].rejected_results) == 1
+
     assert (
         result["verification_results"][0][0].status
         == ConstraintVerificationStatus.UNVERIFIED
     )
 
     provider.search_products.assert_called_once()
-    llm_provider.generate_structured.assert_not_called()
+
+    llm_provider.generate_structured.assert_called_once()
 
 
 def test_mixed_product_acceptance_decisions(
@@ -1920,6 +2013,7 @@ def test_mixed_product_acceptance_decisions(
     initial_state,
     eligible_offer,
 ):
+
     substitute_offer = replace(
         eligible_offer,
         product=replace(
@@ -1929,6 +2023,7 @@ def test_mixed_product_acceptance_decisions(
         ),
         item_id="test-item-2",
     )
+
     rejected_offer = replace(
         eligible_offer,
         product=replace(
@@ -1945,26 +2040,28 @@ def test_mixed_product_acceptance_decisions(
         eligible_offer,
     )
 
-    # All three offers contain the same verified package-size metadata.
-    initial_state["constraint_set"] = replace(
-        initial_state["constraint_set"],
-        constraints=(
-            IngredientConstraint("package_size", "500 g"),
-        ),
-    )
     classifications = {
         eligible_offer.product.name: "exact_match",
         substitute_offer.product.name: "potential_substitute",
         rejected_offer.product.name: "incompatible",
     }
 
-    def generate_assessments(*, instructions, input_text, response_model):
+    def generate_assessments(
+        *,
+        instructions,
+        input_text,
+        response_model,
+    ):
+
         payload = json.loads(input_text)
+
         return ProductSuitabilityBatchResponse(
             assessments=[
                 {
                     "candidate_id": candidate["candidate_id"],
-                    "suitability": classifications[candidate["product_name"]],
+                    "suitability": classifications[
+                        candidate["product_name"]
+                    ],
                     "reason": "Simulated suitability",
                     "proposed_evidence": [],
                 }
@@ -1978,31 +2075,45 @@ def test_mixed_product_acceptance_decisions(
 
     result = graph.invoke(initial_state)
 
-    # The aggregate status is accepted, but other individual decisions
-    # remain available and are not automatically accepted.
     assert result["status"] == "accepted"
 
     batch = result["acceptance_result"]
 
     assert len(batch.results) == 3
+
     assert len(batch.accepted_results) == 1
+
     assert len(batch.approval_required_results) == 1
+
     assert len(batch.rejected_results) == 1
 
-    assert batch.accepted_offers == (eligible_offer,)
-    assert batch.approval_required_results[0].offer == substitute_offer
+    assert batch.accepted_offers == (
+        eligible_offer,
+    )
+
+    assert batch.approval_required_results[0].offer == (
+        substitute_offer
+    )
+
     assert batch.rejected_results[0].offer == rejected_offer
 
-    assert tuple(item.assessment for item in batch.results) == (
-        result["suitability_result"].assessments
-    )
-    assert tuple(item.offer for item in batch.results) == tuple(
+    assert tuple(
+        item.assessment
+        for item in batch.results
+    ) == result["suitability_result"].assessments
+
+    assert tuple(
+        item.offer
+        for item in batch.results
+    ) == tuple(
         candidate.offer
         for candidate in result["hybrid_result"].ranked_candidates
     )
 
     verification = result["verification_results"]
+
     assert len(verification) == 3
+
     assert all(
         len(records) == 1
         and records[0].status == ConstraintVerificationStatus.SATISFIED
@@ -2010,7 +2121,9 @@ def test_mixed_product_acceptance_decisions(
     )
 
     provider.search_products.assert_called_once()
+
     assessment_llm_provider.generate_structured.assert_called_once()
+
     llm_provider.generate_structured.assert_not_called()
 
 
@@ -2022,6 +2135,7 @@ def test_approval_required_status_with_rejected_candidates(
     initial_state,
     eligible_offer,
 ):
+
     rejected_offer = replace(
         eligible_offer,
         product=replace(
@@ -2031,19 +2145,21 @@ def test_approval_required_status_with_rejected_candidates(
         ),
         item_id="test-item-2",
     )
+
     provider.search_products.return_value = (
         eligible_offer,
         rejected_offer,
     )
-    initial_state["constraint_set"] = replace(
-        initial_state["constraint_set"],
-        constraints=(
-            IngredientConstraint("package_size", "500 g"),
-        ),
-    )
 
-    def generate_assessments(*, instructions, input_text, response_model):
+    def generate_assessments(
+        *,
+        instructions,
+        input_text,
+        response_model,
+    ):
+
         payload = json.loads(input_text)
+
         return ProductSuitabilityBatchResponse(
             assessments=[
                 {
@@ -2067,14 +2183,749 @@ def test_approval_required_status_with_rejected_candidates(
     result = graph.invoke(initial_state)
 
     assert result["status"] == "approval_required"
+
     batch = result["acceptance_result"]
+
     assert batch.accepted_results == ()
+
     assert batch.accepted_offers == ()
+
     assert len(batch.approval_required_results) == 1
+
     assert batch.approval_required_results[0].offer == eligible_offer
+
     assert len(batch.rejected_results) == 1
+
     assert batch.rejected_results[0].offer == rejected_offer
+
     assert len(result["verification_results"]) == 2
 
     provider.search_products.assert_called_once()
+
     llm_provider.generate_structured.assert_not_called()
+
+
+# ============================================================
+# NEW: Agentic recovery after product rejection
+# ============================================================
+
+
+def test_successful_recovery_after_product_rejection(
+    graph,
+    provider,
+    llm_provider,
+    embedding_provider,
+    assessment_llm_provider,
+    initial_state,
+    eligible_offer,
+):
+
+    rejected_offer = replace(
+        eligible_offer,
+        product=replace(
+            eligible_offer.product,
+            product_id="test-product-2",
+            name="Chickpea Flour",
+        ),
+        item_id="test-item-2",
+    )
+
+    provider.search_products.side_effect = [
+        (rejected_offer,),
+        (eligible_offer,),
+    ]
+
+    assessment_llm_provider.generate_structured.side_effect = [
+        assessment_response(
+            "incompatible",
+            reason="Different product form",
+        ),
+        assessment_response(
+            "exact_match",
+            reason="Correct ingredient",
+        ),
+    ]
+
+    llm_provider.generate_structured.return_value = (
+        SearchRevisionResponse(
+            search_term="Garbanzo Beans",
+            reason="Search using an equivalent ingredient name",
+        )
+    )
+
+    result = graph.invoke(initial_state)
+
+    assert result["status"] == "accepted"
+
+    assert result["attempted_queries"] == (
+        "Chickpeas",
+        "Garbanzo Beans",
+    )
+
+    assert result["query"].ingredient_name == "Chickpeas"
+
+    assert result["query"].search_term == "Garbanzo Beans"
+
+    assert result["acceptance_result"].accepted_offers == (
+        eligible_offer,
+    )
+
+    assert result["acceptance_result"].rejected_results == ()
+
+    assert result["search_result"].offers == (
+        eligible_offer,
+    )
+
+    assert provider.search_products.call_count == 2
+
+    assert embedding_provider.embed.call_count == 2
+
+    assert assessment_llm_provider.generate_structured.call_count == 2
+
+    llm_provider.generate_structured.assert_called_once()
+
+    payload = json.loads(
+        llm_provider.generate_structured.call_args
+        .kwargs["input_text"]
+    )
+
+    assert payload["search_outcome"] == (
+        "No acceptable products"
+    )
+
+    assert payload["ingredient_name"] == "Chickpeas"
+
+    assert payload["attempted_queries"] == [
+        "Chickpeas",
+    ]
+
+    assert len(payload["rejected_products"]) == 1
+
+    rejected_product = payload["rejected_products"][0]
+
+    assert rejected_product["product_name"] == "Chickpea Flour"
+
+    assert rejected_product["suitability"] == "incompatible"
+
+    assert rejected_product["suitability_reason"] == (
+        "Different product form"
+    )
+
+    assert rejected_product["acceptance_reason"] == (
+        "Product is incompatible with the requirement"
+    )
+
+    assert rejected_product["constraint_verification"] == [
+        {
+            "attribute": "package_size",
+            "expected_value": "500 g",
+            "status": "satisfied",
+        }
+    ]
+
+
+def test_recovery_preserves_mandatory_constraints(
+    graph,
+    provider,
+    llm_provider,
+    assessment_llm_provider,
+    initial_state,
+    eligible_offer,
+):
+
+    original_constraints = initial_state["constraint_set"]
+
+    original_requirement = initial_state["requirement"]
+
+    rejected_offer = replace(
+        eligible_offer,
+        product=replace(
+            eligible_offer.product,
+            product_id="test-product-2",
+            package_size="1 kg",
+        ),
+        item_id="test-item-2",
+    )
+
+    provider.search_products.side_effect = [
+        (rejected_offer,),
+        (eligible_offer,),
+    ]
+
+    set_assessment(
+        assessment_llm_provider,
+        "exact_match",
+    )
+
+    llm_provider.generate_structured.return_value = (
+        SearchRevisionResponse(
+            search_term="Garbanzo Beans 500 g",
+            reason="Search for the required package size",
+        )
+    )
+
+    result = graph.invoke(initial_state)
+
+    assert result["status"] == "accepted"
+
+    assert result["constraint_set"] == original_constraints
+
+    assert result["requirement"] == original_requirement
+
+    assert result["acceptance_result"].accepted_offers == (
+        eligible_offer,
+    )
+
+    payload = json.loads(
+        llm_provider.generate_structured.call_args
+        .kwargs["input_text"]
+    )
+
+    assert payload["mandatory_constraints"] == [
+        {
+            "attribute": "package_size",
+            "expected_value": "500 g",
+        }
+    ]
+
+    rejected_product = payload["rejected_products"][0]
+
+    assert rejected_product["suitability"] == "exact_match"
+
+    assert rejected_product["constraint_verification"] == [
+        {
+            "attribute": "package_size",
+            "expected_value": "500 g",
+            "status": "violated",
+        }
+    ]
+
+    assert (
+        result["verification_results"][0][0].status
+        == ConstraintVerificationStatus.SATISFIED
+    )
+
+    assert provider.search_products.call_count == 2
+
+
+def test_recovery_stops_at_maximum_attempts(
+    graph,
+    provider,
+    llm_provider,
+    assessment_llm_provider,
+    initial_state,
+    eligible_offer,
+):
+
+    provider.search_products.return_value = (
+        eligible_offer,
+    )
+
+    set_assessment(
+        assessment_llm_provider,
+        "incompatible",
+    )
+
+    llm_provider.generate_structured.side_effect = [
+        SearchRevisionResponse(
+            search_term="Garbanzo Beans",
+            reason="Alternative search term",
+        ),
+        SearchRevisionResponse(
+            search_term="Garbanzo",
+            reason="Shorter search term",
+        ),
+    ]
+
+    result = graph.invoke(initial_state)
+
+    assert result["status"] == "no_acceptable_products"
+
+    assert result["attempted_queries"] == (
+        "Chickpeas",
+        "Garbanzo Beans",
+        "Garbanzo",
+    )
+
+    assert provider.search_products.call_count == 3
+
+    assert llm_provider.generate_structured.call_count == 2
+
+    assert assessment_llm_provider.generate_structured.call_count == 3
+
+    assert result["acceptance_result"].accepted_offers == ()
+
+    assert len(result["acceptance_result"].rejected_results) == 1
+
+
+def test_recovery_respects_single_attempt_limit(
+    search_service,
+    provider,
+    llm_provider,
+    semantic_relevance_service,
+    suitability_service,
+    assessment_llm_provider,
+    initial_state,
+    eligible_offer,
+):
+
+    graph = build_ingredient_product_search_graph(
+        search_service=search_service,
+        llm_provider=llm_provider,
+        semantic_relevance_service=semantic_relevance_service,
+        suitability_service=suitability_service,
+        max_attempts=1,
+    )
+
+    provider.search_products.return_value = (
+        eligible_offer,
+    )
+
+    set_assessment(
+        assessment_llm_provider,
+        "incompatible",
+    )
+
+    result = graph.invoke(initial_state)
+
+    assert result["status"] == "no_acceptable_products"
+
+    assert result["attempted_queries"] == (
+        "Chickpeas",
+    )
+
+    provider.search_products.assert_called_once()
+
+    llm_provider.generate_structured.assert_not_called()
+
+    assessment_llm_provider.generate_structured.assert_called_once()
+
+
+def test_recovery_respects_five_attempt_limit(
+    search_service,
+    provider,
+    llm_provider,
+    semantic_relevance_service,
+    suitability_service,
+    assessment_llm_provider,
+    initial_state,
+    eligible_offer,
+):
+
+    graph = build_ingredient_product_search_graph(
+        search_service=search_service,
+        llm_provider=llm_provider,
+        semantic_relevance_service=semantic_relevance_service,
+        suitability_service=suitability_service,
+        max_attempts=5,
+    )
+
+    provider.search_products.return_value = (
+        eligible_offer,
+    )
+
+    set_assessment(
+        assessment_llm_provider,
+        "incompatible",
+    )
+
+    alternative_queries = [
+        "Garbanzo Beans",
+        "Garbanzo",
+        "Whole Chickpeas",
+        "Whole Garbanzo Beans",
+    ]
+
+    llm_provider.generate_structured.side_effect = [
+        SearchRevisionResponse(
+            search_term=term,
+            reason="Alternative search term",
+        )
+        for term in alternative_queries
+    ]
+
+    result = graph.invoke(
+        initial_state,
+        config={"recursion_limit": 40},
+    )
+
+    assert result["status"] == "no_acceptable_products"
+
+    assert result["attempted_queries"] == (
+        "Chickpeas",
+        *alternative_queries,
+    )
+
+    assert provider.search_products.call_count == 5
+
+    assert llm_provider.generate_structured.call_count == 4
+
+    assert assessment_llm_provider.generate_structured.call_count == 5
+
+
+def test_recovery_llm_abstains(
+    graph,
+    provider,
+    llm_provider,
+    assessment_llm_provider,
+    initial_state,
+    eligible_offer,
+):
+
+    provider.search_products.return_value = (
+        eligible_offer,
+    )
+
+    set_assessment(
+        assessment_llm_provider,
+        "uncertain",
+    )
+
+    llm_provider.generate_structured.return_value = (
+        SearchRevisionResponse(
+            search_term=None,
+            reason="No suitable alternative query exists",
+        )
+    )
+
+    result = graph.invoke(initial_state)
+
+    assert result["status"] == "no_acceptable_products"
+
+    assert result["revision_reason"] == (
+        "No suitable alternative query exists"
+    )
+
+    assert len(result["acceptance_result"].rejected_results) == 1
+
+    provider.search_products.assert_called_once()
+
+    llm_provider.generate_structured.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "repeated_term",
+    [
+        "Chickpeas",
+        "CHICKPEAS",
+        " Chickpeas ",
+    ],
+)
+def test_recovery_rejects_repeated_query(
+    graph,
+    provider,
+    llm_provider,
+    assessment_llm_provider,
+    initial_state,
+    eligible_offer,
+    repeated_term,
+):
+
+    provider.search_products.return_value = (
+        eligible_offer,
+    )
+
+    set_assessment(
+        assessment_llm_provider,
+        "incompatible",
+    )
+
+    llm_provider.generate_structured.return_value = (
+        SearchRevisionResponse(
+            search_term=repeated_term,
+            reason="Repeated search",
+        )
+    )
+
+    result = graph.invoke(initial_state)
+
+    assert result["status"] == "no_acceptable_products"
+
+    assert result["revision_reason"] == (
+        "LLM proposed a previously attempted search term"
+    )
+
+    assert result["attempted_queries"] == (
+        "Chickpeas",
+    )
+
+    provider.search_products.assert_called_once()
+
+    llm_provider.generate_structured.assert_called_once()
+
+
+def test_recovery_revision_provider_failure(
+    graph,
+    provider,
+    llm_provider,
+    assessment_llm_provider,
+    initial_state,
+    eligible_offer,
+):
+
+    provider.search_products.return_value = (
+        eligible_offer,
+    )
+
+    set_assessment(
+        assessment_llm_provider,
+        "incompatible",
+    )
+
+    llm_provider.generate_structured.side_effect = (
+        LLMProviderError(
+            "Revision service unavailable"
+        )
+    )
+
+    result = graph.invoke(initial_state)
+
+    assert result["status"] == "revision_failed"
+
+    assert result["revision_reason"] == (
+        "LLM query revision failed"
+    )
+
+    assert result["acceptance_result"].accepted_offers == ()
+
+    assert len(result["acceptance_result"].rejected_results) == 1
+
+    provider.search_products.assert_called_once()
+
+    llm_provider.generate_structured.assert_called_once()
+
+
+def test_recovery_rejects_blank_search_term(
+    graph,
+    provider,
+    llm_provider,
+    assessment_llm_provider,
+    initial_state,
+    eligible_offer,
+):
+
+    provider.search_products.return_value = (
+        eligible_offer,
+    )
+
+    set_assessment(
+        assessment_llm_provider,
+        "incompatible",
+    )
+
+    llm_provider.generate_structured.return_value = (
+        SearchRevisionResponse(
+            search_term="   ",
+            reason="Invalid revision",
+        )
+    )
+
+    result = graph.invoke(initial_state)
+
+    assert result["status"] == "revision_failed"
+
+    assert result["revision_reason"] == (
+        "LLM returned a blank search term"
+    )
+
+    provider.search_products.assert_called_once()
+
+    llm_provider.generate_structured.assert_called_once()
+
+
+def test_recovery_clears_results_after_failed_search(
+    graph,
+    provider,
+    llm_provider,
+    assessment_llm_provider,
+    initial_state,
+    eligible_offer,
+):
+
+    provider.search_products.side_effect = [
+        (eligible_offer,),
+        RetailerProviderError("HTTP 503"),
+    ]
+
+    set_assessment(
+        assessment_llm_provider,
+        "incompatible",
+    )
+
+    llm_provider.generate_structured.return_value = (
+        SearchRevisionResponse(
+            search_term="Garbanzo Beans",
+            reason="Alternative search term",
+        )
+    )
+
+    result = graph.invoke(initial_state)
+
+    assert result["status"] == "search_failed"
+
+    assert result["search_result"].failure_reason == "HTTP 503"
+
+    assert result["filter_result"] is None
+
+    assert result["hybrid_result"] is None
+
+    assert result["suitability_result"] is None
+
+    assert_no_acceptance(result)
+
+    assert result["attempted_queries"] == (
+        "Chickpeas",
+        "Garbanzo Beans",
+    )
+
+    assert provider.search_products.call_count == 2
+
+    assessment_llm_provider.generate_structured.assert_called_once()
+
+    llm_provider.generate_structured.assert_called_once()
+
+
+def test_recovery_shares_attempt_budget_with_discovery(
+    graph,
+    provider,
+    llm_provider,
+    assessment_llm_provider,
+    initial_state,
+    eligible_offer,
+):
+
+    provider.search_products.side_effect = [
+        (),
+        (eligible_offer,),
+        (eligible_offer,),
+    ]
+
+    set_assessment(
+        assessment_llm_provider,
+        "incompatible",
+    )
+
+    llm_provider.generate_structured.side_effect = [
+        SearchRevisionResponse(
+            search_term="Garbanzo Beans",
+            reason="Alternative ingredient name",
+        ),
+        SearchRevisionResponse(
+            search_term="Garbanzo",
+            reason="Alternative after product rejection",
+        ),
+    ]
+
+    result = graph.invoke(initial_state)
+
+    assert result["status"] == "no_acceptable_products"
+
+    assert result["attempted_queries"] == (
+        "Chickpeas",
+        "Garbanzo Beans",
+        "Garbanzo",
+    )
+
+    assert provider.search_products.call_count == 3
+
+    assert llm_provider.generate_structured.call_count == 2
+
+    assert assessment_llm_provider.generate_structured.call_count == 2
+
+    first_payload = json.loads(
+        llm_provider.generate_structured.call_args_list[0]
+        .kwargs["input_text"]
+    )
+
+    second_payload = json.loads(
+        llm_provider.generate_structured.call_args_list[1]
+        .kwargs["input_text"]
+    )
+
+    assert first_payload["search_outcome"] == "No products found"
+
+    assert "rejected_products" not in first_payload
+
+    assert second_payload["search_outcome"] == (
+        "No acceptable products"
+    )
+
+    assert second_payload["attempted_queries"] == [
+        "Chickpeas",
+        "Garbanzo Beans",
+    ]
+
+    assert len(second_payload["rejected_products"]) == 1
+
+
+def test_recovery_does_not_reuse_stale_rejection_feedback(
+    graph,
+    provider,
+    llm_provider,
+    assessment_llm_provider,
+    initial_state,
+    eligible_offer,
+):
+
+    provider.search_products.side_effect = [
+        (eligible_offer,),
+        (),
+        (eligible_offer,),
+    ]
+
+    assessment_llm_provider.generate_structured.side_effect = [
+        assessment_response(
+            "incompatible",
+        ),
+        assessment_response(
+            "exact_match",
+        ),
+    ]
+
+    llm_provider.generate_structured.side_effect = [
+        SearchRevisionResponse(
+            search_term="Garbanzo Beans",
+            reason="Alternative after rejection",
+        ),
+        SearchRevisionResponse(
+            search_term="Whole Chickpeas",
+            reason="Alternative after empty search",
+        ),
+    ]
+
+    result = graph.invoke(initial_state)
+
+    assert result["status"] == "accepted"
+
+    assert result["attempted_queries"] == (
+        "Chickpeas",
+        "Garbanzo Beans",
+        "Whole Chickpeas",
+    )
+
+    payloads = [
+        json.loads(arguments.kwargs["input_text"])
+        for arguments in llm_provider.generate_structured.call_args_list
+    ]
+
+    assert payloads[0]["search_outcome"] == (
+        "No acceptable products"
+    )
+
+    assert "rejected_products" in payloads[0]
+
+    assert payloads[1]["search_outcome"] == (
+        "No products found"
+    )
+
+    assert "rejected_products" not in payloads[1]
+
+    assert result["acceptance_result"].accepted_offers == (
+        eligible_offer,
+    )
+
+    assert provider.search_products.call_count == 3
+
+    assert llm_provider.generate_structured.call_count == 2
+
+    assert assessment_llm_provider.generate_structured.call_count == 2
