@@ -22,6 +22,8 @@ from backend.integrations.retailers.models import (
 
 from backend.domain.basket_cost_calculator import (
     BasketRequirement,
+    StoreBasketResult,
+    calculate_store_basket_from_accepted_offers,
 )
 
 from backend.domain.ingredient_product_search import (
@@ -188,6 +190,10 @@ class IngredientProductSearchState(TypedDict):
         tuple[str, ...]
     ]
 
+    store_basket_result: NotRequired[
+        StoreBasketResult
+    ]
+
     revision_reason: NotRequired[str]
 
     status: NotRequired[
@@ -227,7 +233,6 @@ def build_ingredient_product_search_graph(
         raise ValueError(
             "Maximum search attempts must be between 1 and 5"
         )
-
 
     def search_products(
         state: IngredientProductSearchState,
@@ -331,8 +336,10 @@ def build_ingredient_product_search_graph(
 
         try:
 
-            semantic_result = semantic_relevance_service.score(
-                filter_result=filter_result,
+            semantic_result = (
+                semantic_relevance_service.score(
+                    filter_result=filter_result,
+                )
             )
 
         except EmbeddingProviderError:
@@ -413,9 +420,13 @@ def build_ingredient_product_search_graph(
                 )
             )
 
-            acceptance_results.append(acceptance)
+            acceptance_results.append(
+                acceptance
+            )
 
-            verification_results.append(verification)
+            verification_results.append(
+                verification
+            )
 
         batch_result = ProductAcceptanceBatchResult(
             suitability_result=suitability_result,
@@ -440,6 +451,40 @@ def build_ingredient_product_search_graph(
                 verification_results
             ),
             "status": status,
+        }
+
+
+    def calculate_store_basket(
+        state: IngredientProductSearchState,
+    ):
+
+        requirement = state["requirement"]
+
+        location = state["location"]
+
+        acceptance_result = state["acceptance_result"]
+
+        assert acceptance_result is not None
+
+        offers = acceptance_result.accepted_offers
+
+        accepted_offers = {
+            requirement: offers,
+        }
+
+        store_basket_result = (
+            calculate_store_basket_from_accepted_offers(
+                requirements=[requirement],
+                location=location,
+                accepted_offers=accepted_offers,
+                currency="USD",
+                allow_promotional=True,
+                allow_unknown_stock=True,
+            )
+        )
+
+        return {
+            "store_basket_result": store_basket_result,
         }
 
 
@@ -498,15 +543,21 @@ def build_ingredient_product_search_graph(
 
             payload["rejected_products"] = [
                 {
-                    "product_name": acceptance.offer.product.name,
+                    "product_name": (
+                        acceptance.offer.product.name
+                    ),
 
-                    "suitability": acceptance.suitability.value,
+                    "suitability": (
+                        acceptance.suitability.value
+                    ),
 
                     "suitability_reason": (
                         acceptance.assessment.reason
                     ),
 
-                    "acceptance_reason": acceptance.reason,
+                    "acceptance_reason": (
+                        acceptance.reason
+                    ),
 
                     "constraint_verification": [
                         {
@@ -518,7 +569,9 @@ def build_ingredient_product_search_graph(
                                 verification.constraint.expected_value
                             ),
 
-                            "status": verification.status.value,
+                            "status": (
+                                verification.status.value
+                            ),
                         }
                         for verification in product_verification
                     ],
@@ -644,7 +697,11 @@ def build_ingredient_product_search_graph(
 
     def route_after_acceptance(
         state: IngredientProductSearchState,
-    ) -> Literal["revise", "finish"]:
+    ) -> Literal["revise", "calculate", "finish"]:
+
+        if state["status"] == "accepted":
+
+            return "calculate"
 
         if (
             state["status"] == "no_acceptable_products"
@@ -671,7 +728,7 @@ def build_ingredient_product_search_graph(
         IngredientProductSearchState,
     )
 
-    # Register graph nodes
+    # Register graph nodes.
 
     builder.add_node(
         "search_products",
@@ -703,7 +760,12 @@ def build_ingredient_product_search_graph(
         revise_query,
     )
 
-    # Define graph edges
+    builder.add_node(
+        "calculate",
+        calculate_store_basket,
+    )
+
+    # Define graph edges.
 
     builder.add_edge(
         START,
@@ -751,6 +813,7 @@ def build_ingredient_product_search_graph(
         "verify_and_accept_candidates",
         route_after_acceptance,
         {
+            "calculate": "calculate",
             "revise": "revise_query",
             "finish": END,
         },
@@ -763,6 +826,11 @@ def build_ingredient_product_search_graph(
             "search": "search_products",
             "finish": END,
         },
+    )
+
+    builder.add_edge(
+        "calculate",
+        END,
     )
 
     return builder.compile()
