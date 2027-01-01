@@ -40,6 +40,26 @@ from backend.domain.combined_cost_optimizer import (
     optimize_combined_cost,
 )
 
+from collections.abc import Mapping
+
+from langgraph.graph.state import CompiledStateGraph
+
+from backend.agents.ingredient_product_search import (
+    IngredientProductSearchState,
+)
+
+from backend.domain.ingredient_constraint import (
+    IngredientConstraintSet,
+)
+
+from backend.domain.ingredient_product_search import (
+    IngredientSearchQuery,
+)
+
+from backend.domain.basket_cost_calculator import (
+    calculate_store_basket_from_accepted_offers,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class RetailerDiscoveryResult:
@@ -492,4 +512,252 @@ class BasketOptimizationService:
             candidate_locations=candidate_locations,
             offer_results=offer_results,
             optimization=combined_result,
+        )
+
+
+    def calculate_agentic_store_basket(
+        self,
+        requirements: list[BasketRequirement],
+        ingredient_names: Mapping[int, str],
+        constraint_sets: Mapping[
+            BasketRequirement,
+            IngredientConstraintSet,
+        ],
+        location: RetailerLocation,
+        search_graph: CompiledStateGraph,
+        *,
+        limit: int = 10,
+    ) -> StoreBasketResult:
+
+        if not 1 <= limit <= 20:
+
+            raise ValueError(
+                "Search limit must be between 1 and 20"
+            )
+
+        # Validate basket requirements before external API calls.
+
+        calculate_store_basket_from_accepted_offers(
+            requirements=requirements,
+            location=location,
+            accepted_offers={},
+        )
+
+        initial_states: list[
+            IngredientProductSearchState
+        ] = []
+
+        # Prepare and validate each ingredient search.
+
+        for requirement in requirements:
+
+            ingredient_name = ingredient_names.get(
+                requirement.ingredient_id
+            )
+
+            if ingredient_name is None:
+
+                raise ValueError(
+                    "Ingredient name is missing for "
+                    f"ingredient ID {requirement.ingredient_id}"
+                )
+
+            constraint_set = constraint_sets.get(
+                requirement
+            )
+
+            if constraint_set is None:
+
+                raise ValueError(
+                    "Constraint set is missing for "
+                    f"ingredient ID {requirement.ingredient_id}"
+                )
+
+            if constraint_set.requirement != requirement:
+
+                raise ValueError(
+                    "Constraint set must match "
+                    "the basket requirement"
+                )
+
+            query = IngredientSearchQuery(
+                ingredient_id=requirement.ingredient_id,
+                ingredient_name=ingredient_name,
+            )
+
+            initial_states.append(
+                {
+                    "query": query,
+                    "requirement": requirement,
+                    "constraint_set": constraint_set,
+                    "location": location,
+                    "limit": limit,
+                }
+            )
+
+        accepted_offers: dict[
+            BasketRequirement,
+            tuple[RetailerOffer, ...],
+        ] = {}
+
+        # Invoke the agent independently for each ingredient.
+
+        for state in initial_states:
+
+            requirement = state["requirement"]
+
+            result = search_graph.invoke(
+                state,
+                config={
+                    "recursion_limit": 40,
+                },
+            )
+
+            acceptance_result = result.get(
+                "acceptance_result"
+            )
+
+            if (
+                result.get("status") == "accepted"
+                and acceptance_result is not None
+            ):
+
+                accepted_offers[requirement] = (
+                    acceptance_result.accepted_offers
+                )
+
+            else:
+
+                accepted_offers[requirement] = ()
+
+        # Calculate the complete basket for this store.
+
+        return calculate_store_basket_from_accepted_offers(
+            requirements=requirements,
+            location=location,
+            accepted_offers=accepted_offers,
+            currency="USD",
+            allow_promotional=True,
+            allow_unknown_stock=True,
+        )
+
+
+    def calculate_agentic_candidate_baskets(
+        self,
+        requirements: list[BasketRequirement],
+        ingredient_names: Mapping[int, str],
+        constraint_sets: Mapping[
+            BasketRequirement,
+            IngredientConstraintSet,
+        ],
+        locations: tuple[RetailerLocation, ...],
+        search_graphs: Mapping[str, CompiledStateGraph],
+        *,
+        limit: int = 10,
+    ) -> tuple[StoreBasketResult, ...]:
+
+        if not 1 <= limit <= 20:
+            raise ValueError(
+                "Search limit must be between 1 and 20"
+            )
+
+        if not locations:
+            raise ValueError(
+                "At least one location is required"
+            )
+
+        # Validate retailer keys.
+        for retailer in search_graphs:
+            if not retailer or retailer != retailer.strip().lower():
+                raise ValueError(
+                    f"Invalid retailer name: {retailer}"
+                )
+
+        # Validate graph availability.
+        for location in locations:
+            if location.retailer not in search_graphs:
+                raise ValueError(
+                    f"No search graph configured for "
+                    f"retailer: {location.retailer}"
+                )
+
+        # Prevent duplicate store calculations.
+        location_keys = {
+            (location.retailer, location.location_id)
+            for location in locations
+        }
+
+        if len(location_keys) != len(locations):
+            raise ValueError("Duplicate store locations")
+
+        results: list[StoreBasketResult] = []
+
+        for location in locations:
+
+            result = self.calculate_agentic_store_basket(
+                requirements=requirements,
+                ingredient_names=ingredient_names,
+                constraint_sets=constraint_sets,
+                location=location,
+                search_graph=search_graphs[location.retailer],
+                limit=limit,
+            )
+
+            results.append(result)
+
+        return tuple(results)
+
+
+    def optimize_agentic_baskets(
+        self,
+        requirements: list[BasketRequirement],
+        ingredient_names: Mapping[int, str],
+        constraint_sets: Mapping[
+            BasketRequirement,
+            IngredientConstraintSet,
+        ],
+        locations: tuple[RetailerLocation, ...],
+        search_graphs: Mapping[str, CompiledStateGraph],
+        origin: GeoPoint,
+        cost_per_mile: Decimal,
+        *,
+        max_stores: int = 2,
+        limit: int = 10,
+    ) -> CombinedOptimizationResult:
+
+        if not 1 <= max_stores <= 3:
+
+            raise ValueError(
+                "Maximum stores must be between 1 and 3"
+            )
+
+        if (
+            not cost_per_mile.is_finite()
+            or cost_per_mile < 0
+        ):
+
+            raise ValueError(
+                "Cost per mile must be finite and non-negative"
+            )
+
+        basket_results = self.calculate_agentic_candidate_baskets(
+            requirements=requirements,
+            ingredient_names=ingredient_names,
+            constraint_sets=constraint_sets,
+            locations=locations,
+            search_graphs=search_graphs,
+            limit=limit,
+        )
+
+        basket_result = self.optimize_candidate_baskets(
+            requirements=requirements,
+            basket_results=basket_results,
+            max_stores=max_stores,
+            currency="USD",
+        )
+
+        return self.optimize_candidate_costs(
+            basket_result=basket_result,
+            origin=origin,
+            cost_per_mile=cost_per_mile,
         )
