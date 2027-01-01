@@ -43,6 +43,7 @@ from backend.domain.product_acceptance_policy import (
     ProductAcceptanceBatchResult,
     evaluate_product_acceptance,
     evaluate_product_acceptance_batch,
+    resolve_product_approval,
 )
 
 from backend.integrations.retailers.models import (
@@ -220,6 +221,24 @@ def accepted_result(exact_assessment):
 
 
 @pytest.fixture
+def pending_result(substitute_assessment):
+
+    return evaluate_product_acceptance(
+        assessment=substitute_assessment,
+        mandatory_constraints_verified=True,
+    )
+
+
+@pytest.fixture
+def approved_result(pending_result):
+
+    return resolve_product_approval(
+        result=pending_result,
+        approved=True,
+    )
+
+
+@pytest.fixture
 def constraint_verifier():
 
     return Mock(
@@ -256,6 +275,11 @@ def test_acceptance_decision_values():
     assert (
         ProductAcceptanceDecision.REQUIRES_APPROVAL.value
         == "requires_approval"
+    )
+
+    assert (
+        ProductAcceptanceDecision.APPROVED_SUBSTITUTE.value
+        == "approved_substitute"
     )
 
     assert ProductAcceptanceDecision.REJECTED.value == (
@@ -328,7 +352,10 @@ def test_invalid_reason_type(exact_assessment, reason):
 )
 def test_invalid_assessment(assessment):
 
-    with pytest.raises(ValueError, match="Invalid product suitability"):
+    with pytest.raises(
+        ValueError,
+        match="Invalid product suitability",
+    ):
 
         ProductAcceptanceResult(
             assessment=assessment,
@@ -343,7 +370,10 @@ def test_invalid_assessment(assessment):
 )
 def test_invalid_decision(exact_assessment, decision):
 
-    with pytest.raises(ValueError, match="Invalid product acceptance"):
+    with pytest.raises(
+        ValueError,
+        match="Invalid product acceptance",
+    ):
 
         ProductAcceptanceResult(
             assessment=exact_assessment,
@@ -352,8 +382,14 @@ def test_invalid_decision(exact_assessment, decision):
         )
 
 
-@pytest.mark.parametrize("suitability", list(ProductSuitability))
-@pytest.mark.parametrize("decision", list(ProductAcceptanceDecision))
+@pytest.mark.parametrize(
+    "suitability",
+    list(ProductSuitability),
+)
+@pytest.mark.parametrize(
+    "decision",
+    list(ProductAcceptanceDecision),
+)
 def test_decision_consistency(
     exact_assessment,
     suitability,
@@ -372,7 +408,10 @@ def test_decision_consistency(
             and suitability == ProductSuitability.EXACT_MATCH
         )
         or (
-            decision == ProductAcceptanceDecision.REQUIRES_APPROVAL
+            decision in (
+                ProductAcceptanceDecision.REQUIRES_APPROVAL,
+                ProductAcceptanceDecision.APPROVED_SUBSTITUTE,
+            )
             and suitability == ProductSuitability.POTENTIAL_SUBSTITUTE
         )
     )
@@ -608,7 +647,10 @@ def test_invalid_verification_value(
     verified,
 ):
 
-    with pytest.raises(ValueError, match="must be a boolean"):
+    with pytest.raises(
+        ValueError,
+        match="must be a boolean",
+    ):
 
         evaluate_product_acceptance(
             assessment=exact_assessment,
@@ -653,7 +695,10 @@ def test_batch_preserves_assessment_order(
 
 def test_invalid_batch_suitability_result(batch_result):
 
-    with pytest.raises(ValueError, match="Invalid product suitability"):
+    with pytest.raises(
+        ValueError,
+        match="Invalid product suitability",
+    ):
 
         replace(
             batch_result,
@@ -663,7 +708,10 @@ def test_invalid_batch_suitability_result(batch_result):
 
 def test_batch_requires_tuple(batch_result):
 
-    with pytest.raises(ValueError, match="must be a tuple"):
+    with pytest.raises(
+        ValueError,
+        match="must be a tuple",
+    ):
 
         replace(
             batch_result,
@@ -673,7 +721,10 @@ def test_batch_requires_tuple(batch_result):
 
 def test_batch_rejects_invalid_result(batch_result):
 
-    with pytest.raises(ValueError, match="Invalid product acceptance result"):
+    with pytest.raises(
+        ValueError,
+        match="Invalid product acceptance result",
+    ):
 
         replace(
             batch_result,
@@ -683,7 +734,10 @@ def test_batch_rejects_invalid_result(batch_result):
 
 def test_batch_rejects_missing_result(batch_result):
 
-    with pytest.raises(ValueError, match="must match suitability"):
+    with pytest.raises(
+        ValueError,
+        match="must match suitability",
+    ):
 
         replace(
             batch_result,
@@ -693,7 +747,10 @@ def test_batch_rejects_missing_result(batch_result):
 
 def test_batch_rejects_additional_result(batch_result):
 
-    with pytest.raises(ValueError, match="must match suitability"):
+    with pytest.raises(
+        ValueError,
+        match="must match suitability",
+    ):
 
         replace(
             batch_result,
@@ -706,7 +763,10 @@ def test_batch_rejects_additional_result(batch_result):
 
 def test_batch_rejects_incorrect_order(batch_result):
 
-    with pytest.raises(ValueError, match="must match suitability"):
+    with pytest.raises(
+        ValueError,
+        match="must match suitability",
+    ):
 
         replace(
             batch_result,
@@ -724,7 +784,10 @@ def test_batch_rejects_duplicate_result(batch_result):
         *batch_result.results[2:],
     )
 
-    with pytest.raises(ValueError, match="must match suitability"):
+    with pytest.raises(
+        ValueError,
+        match="must match suitability",
+    ):
 
         replace(
             batch_result,
@@ -1020,7 +1083,10 @@ def test_invalid_constraint_verifier(
     verifier,
 ):
 
-    with pytest.raises(ValueError, match="must be callable"):
+    with pytest.raises(
+        ValueError,
+        match="must be callable",
+    ):
 
         evaluate_product_acceptance_batch(
             suitability_result,
@@ -1041,7 +1107,10 @@ def test_invalid_verifier_response(
         return_value=verification_result,
     )
 
-    with pytest.raises(ValueError, match="must be a boolean"):
+    with pytest.raises(
+        ValueError,
+        match="must be a boolean",
+    ):
 
         evaluate_product_acceptance_batch(
             suitability_result,
@@ -1115,3 +1184,628 @@ def test_complete_acceptance_workflow(
     assert accepted_offer.product.name == (
         "Long Grain White Rice"
     )
+
+
+# ============================================================
+# Human-in-the-Loop - Product approval
+# ============================================================
+
+
+def test_approve_pending_substitute(pending_result):
+
+    result = resolve_product_approval(
+        result=pending_result,
+        approved=True,
+    )
+
+    assert (
+        result.decision
+        == ProductAcceptanceDecision.APPROVED_SUBSTITUTE
+    )
+
+    assert result.reason == (
+        "Potential substitute approved by user"
+    )
+
+    assert result.is_accepted is True
+
+
+def test_reject_pending_substitute(pending_result):
+
+    result = resolve_product_approval(
+        result=pending_result,
+        approved=False,
+    )
+
+    assert (
+        result.decision
+        == ProductAcceptanceDecision.REJECTED
+    )
+
+    assert result.reason == (
+        "Potential substitute rejected by user"
+    )
+
+    assert result.is_accepted is False
+
+
+@pytest.mark.parametrize(
+    "approved",
+    [True, False],
+)
+def test_approval_preserves_assessment(
+    pending_result,
+    approved,
+):
+
+    result = resolve_product_approval(
+        result=pending_result,
+        approved=approved,
+    )
+
+    assert result.assessment is pending_result.assessment
+
+    assert result.requirement is pending_result.requirement
+
+    assert result.offer is pending_result.offer
+
+    assert (
+        result.suitability
+        == ProductSuitability.POTENTIAL_SUBSTITUTE
+    )
+
+
+def test_approval_does_not_modify_original_result(
+    pending_result,
+):
+
+    original_reason = pending_result.reason
+
+    result = resolve_product_approval(
+        result=pending_result,
+        approved=True,
+    )
+
+    assert result is not pending_result
+
+    assert (
+        pending_result.decision
+        == ProductAcceptanceDecision.REQUIRES_APPROVAL
+    )
+
+    assert pending_result.reason == original_reason
+
+    assert pending_result.is_accepted is False
+
+
+def test_approved_substitute_is_accepted(
+    approved_result,
+):
+
+    assert approved_result.is_accepted is True
+
+    assert (
+        approved_result.suitability
+        == ProductSuitability.POTENTIAL_SUBSTITUTE
+    )
+
+
+def test_approved_substitute_is_immutable(
+    approved_result,
+):
+
+    with pytest.raises(FrozenInstanceError):
+
+        approved_result.reason = "Modified"
+
+
+# ============================================================
+# Human-in-the-Loop - Input validation
+# ============================================================
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        123,
+        "invalid",
+        [],
+        {},
+        True,
+    ],
+)
+def test_invalid_approval_result(result):
+
+    with pytest.raises(
+        ValueError,
+        match="Invalid product acceptance result",
+    ):
+
+        resolve_product_approval(
+            result=result,
+            approved=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "approved",
+    [
+        None,
+        0,
+        1,
+        "true",
+        "false",
+        "approve",
+        "reject",
+        [],
+        {},
+    ],
+)
+def test_invalid_approval_decision(
+    pending_result,
+    approved,
+):
+
+    with pytest.raises(
+        ValueError,
+        match="Approval decision must be a boolean",
+    ):
+
+        resolve_product_approval(
+            result=pending_result,
+            approved=approved,
+        )
+
+
+# ============================================================
+# Human-in-the-Loop - Invalid decision transitions
+# ============================================================
+
+
+@pytest.mark.parametrize(
+    "approved",
+    [True, False],
+)
+def test_cannot_resolve_automatically_accepted_product(
+    accepted_result,
+    approved,
+):
+
+    with pytest.raises(
+        ValueError,
+        match="Product is not awaiting approval",
+    ):
+
+        resolve_product_approval(
+            result=accepted_result,
+            approved=approved,
+        )
+
+
+@pytest.mark.parametrize(
+    "approved",
+    [True, False],
+)
+def test_cannot_resolve_already_approved_substitute(
+    approved_result,
+    approved,
+):
+
+    with pytest.raises(
+        ValueError,
+        match="Product is not awaiting approval",
+    ):
+
+        resolve_product_approval(
+            result=approved_result,
+            approved=approved,
+        )
+
+
+@pytest.mark.parametrize(
+    "approved",
+    [True, False],
+)
+def test_cannot_resolve_previously_declined_substitute(
+    pending_result,
+    approved,
+):
+
+    rejected_result = resolve_product_approval(
+        result=pending_result,
+        approved=False,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Product is not awaiting approval",
+    ):
+
+        resolve_product_approval(
+            result=rejected_result,
+            approved=approved,
+        )
+
+
+# ============================================================
+# Human-in-the-Loop - Mandatory constraint guardrails
+# ============================================================
+
+
+def test_unverified_substitute_cannot_be_approved(
+    substitute_assessment,
+):
+
+    result = evaluate_product_acceptance(
+        assessment=substitute_assessment,
+        mandatory_constraints_verified=False,
+    )
+
+    assert (
+        result.decision
+        == ProductAcceptanceDecision.REJECTED
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Product is not awaiting approval",
+    ):
+
+        resolve_product_approval(
+            result=result,
+            approved=True,
+        )
+
+
+def test_unverified_exact_match_cannot_be_approved(
+    exact_assessment,
+):
+
+    result = evaluate_product_acceptance(
+        assessment=exact_assessment,
+        mandatory_constraints_verified=False,
+    )
+
+    assert (
+        result.decision
+        == ProductAcceptanceDecision.REJECTED
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Product is not awaiting approval",
+    ):
+
+        resolve_product_approval(
+            result=result,
+            approved=True,
+        )
+
+
+def test_incompatible_product_cannot_be_approved(
+    suitability_result,
+):
+
+    assessment = suitability_result.incompatible_products[0]
+
+    result = evaluate_product_acceptance(
+        assessment=assessment,
+        mandatory_constraints_verified=True,
+    )
+
+    assert (
+        result.decision
+        == ProductAcceptanceDecision.REJECTED
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Product is not awaiting approval",
+    ):
+
+        resolve_product_approval(
+            result=result,
+            approved=True,
+        )
+
+
+def test_uncertain_product_cannot_be_approved(
+    suitability_result,
+):
+
+    assessment = suitability_result.uncertain_products[0]
+
+    result = evaluate_product_acceptance(
+        assessment=assessment,
+        mandatory_constraints_verified=True,
+    )
+
+    assert (
+        result.decision
+        == ProductAcceptanceDecision.REJECTED
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Product is not awaiting approval",
+    ):
+
+        resolve_product_approval(
+            result=result,
+            approved=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "suitability",
+    [
+        ProductSuitability.EXACT_MATCH,
+        ProductSuitability.INCOMPATIBLE,
+        ProductSuitability.UNCERTAIN,
+    ],
+)
+def test_only_substitutes_can_have_approved_substitute_decision(
+    exact_assessment,
+    suitability,
+):
+
+    assessment = replace(
+        exact_assessment,
+        suitability=suitability,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Only potential substitutes",
+    ):
+
+        ProductAcceptanceResult(
+            assessment=assessment,
+            decision=(
+                ProductAcceptanceDecision.APPROVED_SUBSTITUTE
+            ),
+            reason="Invalid human approval",
+        )
+
+
+# ============================================================
+# Human-in-the-Loop - Batch integration
+# ============================================================
+
+
+def test_batch_includes_human_approved_substitute(
+    batch_result,
+):
+
+    updated_results = tuple(
+        resolve_product_approval(
+            result=result,
+            approved=True,
+        )
+        if (
+            result.decision
+            == ProductAcceptanceDecision.REQUIRES_APPROVAL
+        )
+        else result
+        for result in batch_result.results
+    )
+
+    updated_batch = replace(
+        batch_result,
+        results=updated_results,
+    )
+
+    assert len(updated_batch.results) == 5
+
+    assert len(updated_batch.accepted_results) == 2
+
+    assert len(updated_batch.approval_required_results) == 0
+
+    assert len(updated_batch.rejected_results) == 3
+
+    assert {
+        offer.product.product_id
+        for offer in updated_batch.accepted_offers
+    } == {"101", "103"}
+
+
+def test_batch_excludes_human_rejected_substitute(
+    batch_result,
+):
+
+    updated_results = tuple(
+        resolve_product_approval(
+            result=result,
+            approved=False,
+        )
+        if (
+            result.decision
+            == ProductAcceptanceDecision.REQUIRES_APPROVAL
+        )
+        else result
+        for result in batch_result.results
+    )
+
+    updated_batch = replace(
+        batch_result,
+        results=updated_results,
+    )
+
+    assert len(updated_batch.results) == 5
+
+    assert len(updated_batch.accepted_results) == 1
+
+    assert len(updated_batch.approval_required_results) == 0
+
+    assert len(updated_batch.rejected_results) == 4
+
+    assert {
+        offer.product.product_id
+        for offer in updated_batch.accepted_offers
+    } == {"101"}
+
+
+def test_batch_distinguishes_automatic_and_human_acceptance(
+    batch_result,
+):
+
+    updated_batch = replace(
+        batch_result,
+        results=tuple(
+            resolve_product_approval(result, True)
+            if (
+                result.decision
+                == ProductAcceptanceDecision.REQUIRES_APPROVAL
+            )
+            else result
+            for result in batch_result.results
+        ),
+    )
+
+    automatically_accepted = (
+        updated_batch.get_results_by_decision(
+            ProductAcceptanceDecision.ACCEPTED
+        )
+    )
+
+    human_approved = (
+        updated_batch.get_results_by_decision(
+            ProductAcceptanceDecision.APPROVED_SUBSTITUTE
+        )
+    )
+
+    assert len(automatically_accepted) == 1
+
+    assert len(human_approved) == 1
+
+    assert (
+        automatically_accepted[0].offer.product.product_id
+        == "101"
+    )
+
+    assert (
+        human_approved[0].offer.product.product_id
+        == "103"
+    )
+
+
+@pytest.mark.parametrize(
+    "approved",
+    [True, False],
+)
+def test_human_approval_preserves_batch_order(
+    batch_result,
+    approved,
+):
+
+    updated_batch = replace(
+        batch_result,
+        results=tuple(
+            resolve_product_approval(result, approved)
+            if (
+                result.decision
+                == ProductAcceptanceDecision.REQUIRES_APPROVAL
+            )
+            else result
+            for result in batch_result.results
+        ),
+    )
+
+    assert tuple(
+        result.assessment
+        for result in updated_batch.results
+    ) == tuple(
+        result.assessment
+        for result in batch_result.results
+    )
+
+    assert (
+        updated_batch.suitability_result
+        is batch_result.suitability_result
+    )
+
+
+def test_human_approval_preserves_original_batch(
+    batch_result,
+):
+
+    updated_batch = replace(
+        batch_result,
+        results=tuple(
+            resolve_product_approval(result, True)
+            if (
+                result.decision
+                == ProductAcceptanceDecision.REQUIRES_APPROVAL
+            )
+            else result
+            for result in batch_result.results
+        ),
+    )
+
+    assert updated_batch is not batch_result
+
+    assert len(batch_result.accepted_results) == 1
+
+    assert len(batch_result.approval_required_results) == 1
+
+    assert len(updated_batch.accepted_results) == 2
+
+    assert len(updated_batch.approval_required_results) == 0
+
+
+def test_approved_substitute_preserves_original_offer(
+    batch_result,
+):
+
+    pending = batch_result.approval_required_results[0]
+
+    resolved = resolve_product_approval(
+        result=pending,
+        approved=True,
+    )
+
+    updated_batch = replace(
+        batch_result,
+        results=tuple(
+            resolved if result is pending else result
+            for result in batch_result.results
+        ),
+    )
+
+    approved_offer = next(
+        offer
+        for offer in updated_batch.accepted_offers
+        if offer.product.product_id == "103"
+    )
+
+    assert approved_offer is pending.offer
+
+
+@pytest.mark.parametrize(
+    "approved",
+    [True, False],
+)
+def test_all_batch_decisions_remain_accounted_for(
+    batch_result,
+    approved,
+):
+
+    updated_batch = replace(
+        batch_result,
+        results=tuple(
+            resolve_product_approval(result, approved)
+            if (
+                result.decision
+                == ProductAcceptanceDecision.REQUIRES_APPROVAL
+            )
+            else result
+            for result in batch_result.results
+        ),
+    )
+
+    assert (
+        len(updated_batch.accepted_results)
+        + len(updated_batch.approval_required_results)
+        + len(updated_batch.rejected_results)
+    ) == len(updated_batch.results)

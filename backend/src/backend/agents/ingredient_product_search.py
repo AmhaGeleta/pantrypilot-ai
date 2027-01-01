@@ -7,6 +7,12 @@ from pydantic import BaseModel
 
 from langgraph.graph import StateGraph, START, END
 
+from langgraph.checkpoint.base import (
+    BaseCheckpointSaver,
+)
+
+from langgraph.types import interrupt
+
 from backend.integrations.llm.base import (
     LLMProvider,
     LLMProviderError,
@@ -56,7 +62,9 @@ from backend.domain.constraint_verification import (
 from backend.domain.product_acceptance_policy import (
     ProductAcceptanceBatchResult,
     ProductAcceptanceResult,
+    ProductAcceptanceDecision,
     evaluate_product_acceptance_with_evidence,
+    resolve_product_approval,
 )
 
 from backend.services.ingredient_product_search import (
@@ -224,6 +232,7 @@ def build_ingredient_product_search_graph(
     suitability_service: ProductSuitabilityService,
     *,
     max_attempts: int = 3,
+    checkpointer: BaseCheckpointSaver | None = None,
 ):
 
     if (
@@ -233,6 +242,7 @@ def build_ingredient_product_search_graph(
         raise ValueError(
             "Maximum search attempts must be between 1 and 5"
         )
+
 
     def search_products(
         state: IngredientProductSearchState,
@@ -450,6 +460,145 @@ def build_ingredient_product_search_graph(
             "verification_results": tuple(
                 verification_results
             ),
+            "status": status,
+        }
+
+
+    def request_substitute_approval(
+        state: IngredientProductSearchState,
+    ):
+
+        acceptance_result = state["acceptance_result"]
+
+        assert acceptance_result is not None
+
+        if state["status"] != "approval_required":
+
+            raise ValueError(
+                "Product approval is not required"
+            )
+
+        pending_candidates = {
+            candidate_id: result
+            for candidate_id, result in enumerate(
+                acceptance_result.results,
+                start=1,
+            )
+            if (
+                result.decision
+                == ProductAcceptanceDecision.REQUIRES_APPROVAL
+            )
+        }
+
+        if not pending_candidates:
+
+            raise ValueError(
+                "No products are awaiting approval"
+            )
+
+        payload = {
+            "type": "substitute_approval",
+            "ingredient_name": (
+                state["query"].ingredient_name
+            ),
+            "required_quantity": str(
+                state["requirement"].quantity
+            ),
+            "required_unit": (
+                state["requirement"].unit
+            ),
+            "store": state["location"].name,
+            "question": (
+                "Select one potential substitute "
+                "or decline all substitutes."
+            ),
+            "candidates": [
+                {
+                    "candidate_id": candidate_id,
+                    "product_id": result.offer.product.product_id,
+                    "product_name": result.offer.product.name,
+                    "package_size": result.offer.product.package_size,
+                    "regular_price": (
+                        str(result.offer.regular_price)
+                        if result.offer.regular_price is not None
+                        else None
+                    ),
+                    "promotional_price": (
+                        str(result.offer.promotional_price)
+                        if result.offer.promotional_price is not None
+                        else None
+                    ),
+                    "currency": result.offer.currency,
+                    "reason": result.assessment.reason,
+                }
+                for candidate_id, result
+                in pending_candidates.items()
+            ],
+        }
+
+        while True:
+
+            response = interrupt(payload)
+
+            if (
+                isinstance(response, dict)
+                and set(response) == {"candidate_id"}
+            ):
+
+                selected_candidate_id = (
+                    response["candidate_id"]
+                )
+
+                if selected_candidate_id is None:
+
+                    break
+
+                if (
+                    type(selected_candidate_id) is int
+                    and selected_candidate_id
+                    in pending_candidates
+                ):
+
+                    break
+
+            payload = {
+                **payload,
+                "error": (
+                    "Select a valid candidate ID "
+                    "or use null to decline all."
+                ),
+            }
+
+        updated_results = tuple(
+            resolve_product_approval(
+                result=result,
+                approved=(
+                    candidate_id == selected_candidate_id
+                ),
+            )
+            if candidate_id in pending_candidates
+            else result
+            for candidate_id, result in enumerate(
+                acceptance_result.results,
+                start=1,
+            )
+        )
+
+        updated_acceptance = replace(
+            acceptance_result,
+            results=updated_results,
+        )
+
+        if updated_acceptance.accepted_results:
+
+            status = "accepted"
+
+        else:
+
+            status = "no_acceptable_products"
+
+        return {
+            "acceptance_result": updated_acceptance,
             "status": status,
         }
 
@@ -697,11 +846,23 @@ def build_ingredient_product_search_graph(
 
     def route_after_acceptance(
         state: IngredientProductSearchState,
-    ) -> Literal["revise", "calculate", "finish"]:
+    ) -> Literal[
+        "revise",
+        "calculate",
+        "approve",
+        "finish",
+    ]:
 
         if state["status"] == "accepted":
 
             return "calculate"
+
+        if (
+            state["status"] == "approval_required"
+            and checkpointer is not None
+        ):
+
+            return "approve"
 
         if (
             state["status"] == "no_acceptable_products"
@@ -709,6 +870,17 @@ def build_ingredient_product_search_graph(
         ):
 
             return "revise"
+
+        return "finish"
+
+
+    def route_after_approval(
+        state: IngredientProductSearchState,
+    ) -> Literal["calculate", "finish"]:
+
+        if state["status"] == "accepted":
+
+            return "calculate"
 
         return "finish"
 
@@ -753,6 +925,11 @@ def build_ingredient_product_search_graph(
     builder.add_node(
         "verify_and_accept_candidates",
         verify_and_accept_candidates,
+    )
+
+    builder.add_node(
+        "request_substitute_approval",
+        request_substitute_approval,
     )
 
     builder.add_node(
@@ -814,7 +991,17 @@ def build_ingredient_product_search_graph(
         route_after_acceptance,
         {
             "calculate": "calculate",
+            "approve": "request_substitute_approval",
             "revise": "revise_query",
+            "finish": END,
+        },
+    )
+
+    builder.add_conditional_edges(
+        "request_substitute_approval",
+        route_after_approval,
+        {
+            "calculate": "calculate",
             "finish": END,
         },
     )
@@ -833,4 +1020,6 @@ def build_ingredient_product_search_graph(
         END,
     )
 
-    return builder.compile()
+    return builder.compile(
+        checkpointer=checkpointer,
+    )

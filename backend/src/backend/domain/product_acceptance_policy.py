@@ -29,11 +29,14 @@ from backend.domain.constraint_verification import (
     verify_ingredient_constraints,
 )
 
+
 class ProductAcceptanceDecision(StrEnum):
 
     ACCEPTED = "accepted"
 
     REQUIRES_APPROVAL = "requires_approval"
+
+    APPROVED_SUBSTITUTE = "approved_substitute"
 
     REJECTED = "rejected"
 
@@ -42,7 +45,9 @@ class ProductAcceptanceDecision(StrEnum):
 class ProductAcceptanceResult:
 
     assessment: ProductSuitabilityAssessment
+
     decision: ProductAcceptanceDecision
+
     reason: str
 
     def __post_init__(self) -> None:
@@ -95,6 +100,17 @@ class ProductAcceptanceResult:
                 "Only potential substitutes can require approval"
             )
 
+        if (
+            self.decision
+            == ProductAcceptanceDecision.APPROVED_SUBSTITUTE
+            and self.assessment.suitability
+            != ProductSuitability.POTENTIAL_SUBSTITUTE
+        ):
+            raise ValueError(
+                "Only potential substitutes can be approved "
+                "as substitutes"
+            )
+
         object.__setattr__(
             self,
             "reason",
@@ -119,9 +135,9 @@ class ProductAcceptanceResult:
     @property
     def is_accepted(self) -> bool:
 
-        return (
-            self.decision
-            == ProductAcceptanceDecision.ACCEPTED
+        return self.decision in (
+            ProductAcceptanceDecision.ACCEPTED,
+            ProductAcceptanceDecision.APPROVED_SUBSTITUTE,
         )
 
 
@@ -147,8 +163,10 @@ class ProductAcceptanceBatchResult:
         self,
     ) -> tuple[ProductAcceptanceResult, ...]:
 
-        return self.get_results_by_decision(
-            ProductAcceptanceDecision.ACCEPTED
+        return tuple(
+            result
+            for result in self.results
+            if result.is_accepted
         )
 
     @property
@@ -217,6 +235,7 @@ class ProductAcceptanceBatchResult:
             if result.decision == decision
         )
 
+
 def evaluate_product_acceptance(
     assessment: ProductSuitabilityAssessment,
     *,
@@ -242,30 +261,82 @@ def evaluate_product_acceptance(
     if assessment.suitability == ProductSuitability.INCOMPATIBLE:
 
         decision = ProductAcceptanceDecision.REJECTED
+
         reason = "Product is incompatible with the requirement"
 
     elif assessment.suitability == ProductSuitability.UNCERTAIN:
 
         decision = ProductAcceptanceDecision.REJECTED
+
         reason = "Product suitability could not be established"
 
     elif not mandatory_constraints_verified:
 
         decision = ProductAcceptanceDecision.REJECTED
+
         reason = "Mandatory constraints have not been verified"
 
     elif assessment.suitability == ProductSuitability.EXACT_MATCH:
 
         decision = ProductAcceptanceDecision.ACCEPTED
+
         reason = "Exact match with verified mandatory constraints"
 
     else:
 
         decision = ProductAcceptanceDecision.REQUIRES_APPROVAL
+
         reason = "Potential substitute requires user approval"
 
     return ProductAcceptanceResult(
         assessment=assessment,
+        decision=decision,
+        reason=reason,
+    )
+
+
+def resolve_product_approval(
+    result: ProductAcceptanceResult,
+    approved: bool,
+) -> ProductAcceptanceResult:
+
+    if not isinstance(
+        result,
+        ProductAcceptanceResult,
+    ):
+        raise ValueError(
+            "Invalid product acceptance result"
+        )
+
+    if not isinstance(approved, bool):
+        raise ValueError(
+            "Approval decision must be a boolean"
+        )
+
+    if (
+        result.decision
+        != ProductAcceptanceDecision.REQUIRES_APPROVAL
+    ):
+        raise ValueError(
+            "Product is not awaiting approval"
+        )
+
+    if approved:
+
+        decision = (
+            ProductAcceptanceDecision.APPROVED_SUBSTITUTE
+        )
+
+        reason = "Potential substitute approved by user"
+
+    else:
+
+        decision = ProductAcceptanceDecision.REJECTED
+
+        reason = "Potential substitute rejected by user"
+
+    return ProductAcceptanceResult(
+        assessment=result.assessment,
         decision=decision,
         reason=reason,
     )
@@ -341,19 +412,25 @@ def evaluate_product_acceptance_with_evidence(
         assessment,
         ProductSuitabilityAssessment,
     ):
-        raise ValueError("Invalid product suitability assessment")
+        raise ValueError(
+            "Invalid product suitability assessment"
+        )
 
     if not isinstance(
         constraint_set,
         IngredientConstraintSet,
     ):
-        raise ValueError("Invalid ingredient constraint set")
+        raise ValueError(
+            "Invalid ingredient constraint set"
+        )
 
     if not isinstance(
         trusted_evidence,
         ProductEvidenceSet,
     ):
-        raise ValueError("Invalid product evidence set")
+        raise ValueError(
+            "Invalid product evidence set"
+        )
 
     if assessment.requirement != constraint_set.requirement:
 
